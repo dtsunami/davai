@@ -381,6 +381,8 @@ export async function handleCommand(text, deps) {
         if (agent?.txState) {
           for (const k of Object.keys(agent.txState)) delete agent.txState[k];
         }
+        log?.saveTxState?.(agent?.txState);
+        log?.event?.('tx-state-clear', {});
         push({ type: 'notice', message: 'tx state cleared' });
         refresh();
         return { handled: true };

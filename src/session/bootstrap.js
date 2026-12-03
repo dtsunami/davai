@@ -23,7 +23,7 @@ import { SudoAuth, SUDO_TTL_MS } from '../agent/askpass.js';
 import { buildGrounding } from '../agent/grounding.js';
 import { buildSystemPrompt } from '../agent/prompt.js';
 import { SessionLog, pruneSessions } from './log.js';
-import { findSession, restoreLedger } from './resume.js';
+import { findSession, restoreLedger, restoreTxSession } from './resume.js';
 import { drainPendingPrompts } from './promptedit.js';
 import { checkForks, describeStale, describeUnstamped } from '../agent/promptfork.js';
 import { PromptHistory } from './history.js';
@@ -125,8 +125,12 @@ export async function createSession(opts = {}) {
         prompts: cfg.prompts,
       })
     : null;
+  const restoredTx = prior ? restoreTxSession(prior.dir) : null;
+  const restoredTxKeys = restoredTx ? Object.keys(restoredTx.state).length : 0;
   if (resumed) {
+    if (restoredTxKeys) resumed.txStateKeys = restoredTxKeys;
     if (ledger.calibrator?.samples) log.setCalibrator(ledger.calibrator.snapshot());
+    if (restoredTxKeys) log.saveTxState(restoredTx.state);
     log.event('resume', resumed);
   }
 
@@ -142,6 +146,7 @@ export async function createSession(opts = {}) {
     journal,
     artifacts: new Artifacts(),
     log,
+    ...(restoredTx ? { txState: restoredTx.state, txHistory: restoredTx.history } : {}),
     // In memory only, for this process. Headless gets one too: its approvals never carry
     // a password, so sudo commands fail fast exactly as before, with a note saying why.
     sudo: new SudoAuth({ ttlMs: cfg.sudoTtlMs ?? SUDO_TTL_MS }),

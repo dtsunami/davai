@@ -14,7 +14,9 @@ import { Agent } from '../src/agent/loop.js';
 import { Ledger } from '../src/context/ledger.js';
 import { Artifacts } from '../src/context/artifacts.js';
 import { resolveModel } from '../src/config/models.js';
-import { replaySegments } from '../src/session/resume.js';
+import { replaySegments, restoreTxSession } from '../src/session/resume.js';
+import { SessionLog, TX_STATE_FILE } from '../src/session/log.js';
+import { handleCommand } from '../src/ui/commands.js';
 import { setSessionCodeMode } from '../src/session/promptedit.js';
 import { promptDirs, resolvePrompts } from '../src/agent/prompt.js';
 
@@ -457,5 +459,113 @@ describe('operator interactive tx REPL and atomic turn-boundary queueing', () =>
     // Last code unit must NOT be an orphaned high surrogate (0xD800..0xDBFF):
     const last = s.charCodeAt(s.length - 1);
     expect(last < 0xd800 || last > 0xdbff).toBe(true);
+  });
+
+  it('persists txState + txHistory across sessions (including VM cross-realm values and /tx --clear-state)', async () => {
+    const model = resolveModel('anthropic', 'claude-opus-5');
+    const cfg = {
+      cwd: root,
+      home: base,
+      provider: 'anthropic',
+      model,
+      effort: 'high',
+      roDirs: [],
+      shellTimeout: 5000,
+      codeMode: true,
+    };
+    const log1 = new SessionLog({ home: base, cfg, id: 'txsess0001' });
+    const ledger1 = new Ledger({ limit: model.context, compactAt: 0.75 });
+    ledger1.setSystem('sys');
+
+    let turnCall = 0;
+    const provider1 = {
+      async *send() {
+        turnCall++;
+        if (turnCall === 1) {
+          yield {
+            t: 'text',
+            delta:
+              '```da_ops\n' +
+              '{"ops":[{"op":"tx","description":"populate state","code":"state.map = new Map([[\\"a\\", 1]]); state.set = new Set([\\"x\\", \\"y\\"]); state.count = (state.seed || 0) + 5; return state.count;"}]}\n' +
+              '```',
+          };
+          yield { t: 'usage', in: 40, out: 20, cacheRead: 0, cacheWrite: 0 };
+          yield { t: 'stop', reason: 'end_turn' };
+          return;
+        }
+        yield { t: 'text', delta: 'Done.' };
+        yield { t: 'usage', in: 60, out: 5, cacheRead: 0, cacheWrite: 0 };
+        yield { t: 'stop', reason: 'end_turn' };
+      },
+    };
+
+    const agent1 = new Agent({
+      cfg,
+      provider: provider1,
+      makeProvider: () => provider1,
+      ledger: ledger1,
+      sandbox: ctx.sandbox,
+      journal: new Journal({ dir: log1.dir }),
+      artifacts: new Artifacts(),
+      log: log1,
+    });
+    agent1.on('text', () => {});
+    agent1.on('ops-parsed', () => {});
+    agent1.on('ops-result', () => {});
+    agent1.on('usage', () => {});
+    agent1.on('done', () => {});
+
+    // 1. Operator sets `state.seed` via REPL; 2. Agent reads `state.seed` and writes `state.count` + Map/Set:
+    agent1.runOperatorTx('state.seed = 37');
+    await agent1.run('compute total');
+    log1.close('done');
+
+    expect(fs.existsSync(path.join(log1.dir, TX_STATE_FILE))).toBe(true);
+
+    // Restore into a brand-new session/agent as `createSession({ resume })` does:
+    const restored = restoreTxSession(log1.dir);
+    expect(restored.state).toEqual({
+      seed: 37,
+      map: { a: 1 },
+      set: ['x', 'y'],
+      count: 42,
+    });
+    expect(restored.history.map((h) => h.origin)).toEqual(['operator', 'agent']);
+    expect(restored.history[1].output).toBe('42');
+
+    const log2 = new SessionLog({ home: base, cfg, id: 'txsess0002', resumedFrom: log1.id });
+    log2.saveTxState(restored.state);
+    const ledger2 = new Ledger({ limit: model.context, compactAt: 0.75 });
+    ledger2.setSystem('sys');
+    const agent2 = new Agent({
+      cfg,
+      provider: { async *send() {} },
+      makeProvider: () => ({ async *send() {} }),
+      ledger: ledger2,
+      sandbox: ctx.sandbox,
+      journal: new Journal({ dir: log2.dir }),
+      artifacts: new Artifacts(),
+      log: log2,
+      txState: restored.state,
+      txHistory: restored.history,
+    });
+
+    // Resumed agent immediately sees `state.count === 42` and continues `nextTxSeq` monotonic numbering:
+    const step2 = agent2.runOperatorTx('state.count + 8');
+    expect(step2.entry.output).toBe('50');
+    expect(step2.entry.seq).toBe(3);
+
+    // `/tx --clear-state` removes `tx-state.json` on disk so a subsequent resume stays cleared:
+    await handleCommand('/tx --clear-state', {
+      session: { cfg, agent: agent2, ledger: ledger2, sandbox: ctx.sandbox, log: log2 },
+      push: () => {},
+      setPane: () => {},
+      exit: () => {},
+      refresh: () => {},
+    });
+    log2.close('done');
+
+    expect(fs.existsSync(path.join(log2.dir, TX_STATE_FILE))).toBe(false);
+    expect(restoreTxSession(log2.dir).state).toEqual({});
   });
 });

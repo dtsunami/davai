@@ -198,7 +198,9 @@ function banner(session, sidecar, urlCopied) {
     w(
       dim(
         `  resumed ${r.id}: ${r.turns} turn(s), ${r.segments} segment(s)` +
-          (r.omitted ? `, ${r.omitted} omitted` : ''),
+          (r.omitted ? `, ${r.omitted} omitted` : '') +
+          (r.recoveredStream ? ', recovered unfinished stream' : '') +
+          (r.txStateKeys ? `, ${r.txStateKeys} tx state key(s)` : ''),
       ),
     );
   }

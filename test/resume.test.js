@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findSession, replaySegments, restoreLedger } from '../src/session/resume.js';
 import { pruneSessions } from '../src/session/log.js';
+import { StreamLog } from '../src/session/stream.js';
 import { Ledger } from '../src/context/ledger.js';
 
 let home;
@@ -445,5 +446,97 @@ describe('restoreLedger', () => {
     expect(calibrated.calibrator.samples).toBe(4);
     expect(calibrated.calibrator.ratio).toBeCloseTo(1.35, 3);
     expect(calibrated.tokens).toBeGreaterThan(uncalibrated.tokens);
+  });
+
+  it('recovers an unfinished mid-stream turn (text + thinking) from stream.jsonl on SIGKILL resume', () => {
+    const dir = writeSession('strm111111', {
+      startedAt: '2026-09-11T10:00:00.000Z',
+      events: [
+        { type: 'user', text: 'first question' },
+        { type: 'assistant', text: 'first answer', thinking: 'done thinking 1' },
+        { type: 'user', text: 'hard second question' },
+        // Process killed mid-stream on turn 2: no `assistant` event in transcript.jsonl.
+      ],
+    });
+
+    const stream = new StreamLog({ dir, flushBytes: 1 });
+    stream.begin(1, 0);
+    stream.write('thinking', 'done thinking 1');
+    stream.write('text', 'first answer');
+    stream.end({ status: 'ok', stop: 'end_turn' });
+
+    // Turn 2 retried once after a 503, then got SIGKILLed mid-stream on attempt 1:
+    stream.begin(2, 0);
+    stream.write('thinking', 'discarded attempt 0 thought');
+    stream.end({ status: 'error', error: '503 overloaded' });
+    stream.begin(2, 1);
+    stream.write('thinking', 'deep root-cause reasoning');
+    stream.write('text', 'I found the bug in cartTotal:\n```da_ops\n{"ops":[{"op":"read"');
+    stream.flush();
+    // Deliberately no `end()` — simulates SIGKILL.
+    stream.close();
+
+    const ledger = ledgerFor(100_000);
+    const info = restoreLedger(ledger, { id: 'strm111111', dir });
+
+    expect(info.recoveredStream).toBe(true);
+    expect(ledger.segments.map((s) => s.type)).toEqual([
+      'user',
+      'assistant',
+      'user',
+      'assistant',
+      'op-result',
+    ]);
+    // Only the active attempt (attempt 1) is recovered into the ledger, not discarded attempt 0:
+    expect(ledger.segments[3].thinking).toBe('deep root-cause reasoning');
+    expect(ledger.segments[3].part.text).toContain('I found the bug in cartTotal:');
+    expect(ledger.segments[3].part.text).toContain('stream interrupted before completion');
+    expect(ledger.segments[4].part.text).toMatch(/No `da_ops` from that partial turn were executed/);
+    // Conversation roles still alternate cleanly for strict providers:
+    expect(ledger.toMessages().map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'user',
+      'assistant',
+      'user',
+    ]);
+  });
+
+  it('recovers thinking-only mid-stream turns and ignores degenerate repetition stops', () => {
+    const dir = writeSession('strm222222', {
+      startedAt: '2026-09-11T11:00:00.000Z',
+      events: [{ type: 'user', text: 'derive the proof' }],
+    });
+    const stream = new StreamLog({ dir, flushBytes: 1 });
+    stream.begin(1, 0);
+    stream.write('thinking', 'lemma 1 holds because x > 0');
+    stream.flush();
+    stream.close();
+
+    const ledger = ledgerFor(100_000);
+    const info = restoreLedger(ledger, { id: 'strm222222', dir });
+    expect(info.recoveredStream).toBe(true);
+    expect(ledger.segments[1].thinking).toBe('lemma 1 holds because x > 0');
+    expect(ledger.segments[1].part.text).toContain('turn interrupted during reasoning');
+
+    // A degenerate repetition stop must NOT pollute the resumed ledger with garbage:
+    const degenDir = writeSession('strm333333', {
+      startedAt: '2026-09-11T12:00:00.000Z',
+      events: [
+        { type: 'user', text: 'looping turn' },
+        { type: 'assistant-partial', reason: 'cancelled', text: 'abc'.repeat(500) },
+        { type: 'repetition-stop', period: 3, repeats: 500, channel: 'text', turn: 1 },
+      ],
+    });
+    const degenStream = new StreamLog({ dir: degenDir, flushBytes: 1 });
+    degenStream.begin(1, 0);
+    degenStream.write('text', 'abc'.repeat(500));
+    degenStream.end({ status: 'cancelled' });
+    degenStream.close();
+
+    const degenLedger = ledgerFor(100_000);
+    const degenInfo = restoreLedger(degenLedger, { id: 'strm333333', dir: degenDir });
+    expect(degenInfo.recoveredStream).toBeUndefined();
+    expect(degenLedger.segments.map((s) => s.type)).toEqual(['user']);
   });
 });

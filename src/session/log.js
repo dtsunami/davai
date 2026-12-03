@@ -4,6 +4,7 @@
  *   meta.json         provider, model, cwd, argv, start/end, token and cost totals
  *   transcript.jsonl  one object per event
  *   stream.jsonl      raw streamed deltas, written as they arrive (StreamLog)
+ *   tx-state.json     live Code Mode (`tx`) `state` scratchpad, persisted atomically
  *   journal.jsonl     the undo log (written by Journal)
  *   snaps/            pre-change file snapshots
  *
@@ -14,8 +15,74 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Journal } from '../agent/journal.js';
 import { StreamLog } from './stream.js';
 import { FlightRecorder } from './flight.js';
+
+export const TX_STATE_FILE = 'tx-state.json';
+/** Cap persisted `txState` so an accidental multi-hundred-MB scratchpad never stalls turns. */
+const MAX_TX_STATE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Sanitize a VM-mutated `txState` object into a plain JSON-safe tree (handling `node:vm`
+ * cross-realm prototypes, `BigInt`, `Map`/`Set`, `undefined`, functions, and cycles).
+ */
+function sanitizeTxValue(value, seen = new WeakSet()) {
+  if (
+    value === null ||
+    typeof value === 'boolean' ||
+    typeof value === 'string'
+  ) {
+    return value;
+  }
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'bigint') return value.toString();
+  if (
+    value === undefined ||
+    typeof value === 'function' ||
+    typeof value === 'symbol'
+  ) {
+    return undefined;
+  }
+  if (typeof value !== 'object') return undefined;
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (value instanceof Date) return value.toISOString();
+    if (value instanceof RegExp) return value.toString();
+    if (Array.isArray(value)) {
+      return value.map((item) => {
+        const v = sanitizeTxValue(item, seen);
+        return v === undefined ? null : v;
+      });
+    }
+    const tag = Object.prototype.toString.call(value);
+    if (tag === '[object Date]') return new Date(Number(value)).toISOString();
+    if (tag === '[object RegExp]') return String(value);
+    if (tag === '[object Set]') {
+      return [...value].map((item) => {
+        const v = sanitizeTxValue(item, seen);
+        return v === undefined ? null : v;
+      });
+    }
+    if (tag === '[object Map]') {
+      const obj = {};
+      for (const [k, v] of value.entries()) {
+        const clean = sanitizeTxValue(v, seen);
+        if (clean !== undefined) obj[String(k)] = clean;
+      }
+      return obj;
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      const clean = sanitizeTxValue(v, seen);
+      if (clean !== undefined) out[k] = clean;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
 
 /** Anything that looks like a credential is redacted on the way in. */
 const SECRET = /\b(sk-[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,})\b/g;
@@ -143,6 +210,37 @@ export class SessionLog {
   addOps(n) {
     this.totals.ops += n;
     this.#writeMeta();
+  }
+
+  /**
+   * Atomically persist the live Code Mode (`tx`) `state` scratchpad to `tx-state.json`
+   * so `--resume` restores `state` keys that the replayed transcript says exist.
+   * Removes the sidecar when `state` is empty so `/tx --clear-state` persists cleanly.
+   * @param {Record<string, any>|null|undefined} state
+   */
+  saveTxState(state) {
+    const target = path.join(this.dir, TX_STATE_FILE);
+    try {
+      const clean =
+        state && typeof state === 'object' && !Array.isArray(state)
+          ? sanitizeTxValue(state)
+          : {};
+      const keys = clean && typeof clean === 'object' ? Object.keys(clean) : [];
+      if (!keys.length) {
+        fs.rmSync(target, { force: true });
+        return { saved: true, keys: 0 };
+      }
+      const json = JSON.stringify(redact(clean), null, 2) + '\n';
+      const bytes = Buffer.byteLength(json, 'utf8');
+      if (bytes > MAX_TX_STATE_BYTES) {
+        return { saved: false, reason: 'too-large', bytes, maxBytes: MAX_TX_STATE_BYTES };
+      }
+      Journal.atomicWrite(target, Buffer.from(json, 'utf8'));
+      return { saved: true, keys: keys.length, bytes };
+    } catch {
+      /* logging must never take down the REPL */
+      return { saved: false, reason: 'write-error' };
+    }
   }
 
   close(reason = 'exit') {

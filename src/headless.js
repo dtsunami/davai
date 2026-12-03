@@ -31,6 +31,8 @@ export async function runHeadless(input, opts = {}) {
       process.stderr.write(
         `  resumed ${r.id}: ${r.turns} turn(s), ${r.segments} segment(s)` +
           (r.omitted ? `, ${r.omitted} omitted` : '') +
+          (r.recoveredStream ? ', recovered unfinished stream' : '') +
+          (r.txStateKeys ? `, ${r.txStateKeys} tx state key(s)` : '') +
           '\n',
       );
     }

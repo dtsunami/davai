@@ -17,7 +17,8 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { listSessions, readTranscript } from './log.js';
+import { listSessions, readTranscript, TX_STATE_FILE } from './log.js';
+import { readStream } from './stream.js';
 import { extract } from '../agent/parser.js';
 import { DEFAULT_PROMPTS, steerPrompt } from '../agent/prompt.js';
 import { estimate } from '../context/tokens.js';
@@ -74,10 +75,15 @@ export function replaySegments(dir, opts = {}) {
     });
   };
 
+  let completedTurns = 0;
+  /** Latest partial turn captured before a cancel/error, cleared once a later event supersedes it. */
+  let pendingPartial = null;
+
   for (const ev of readTranscript(dir)) {
     switch (ev.type) {
       case 'user':
         flushInterruptedOps();
+        pendingPartial = null;
         if (ev.text) {
           specs.push({
             type: 'user',
@@ -90,6 +96,7 @@ export function replaySegments(dir, opts = {}) {
 
       case 'steer':
         flushInterruptedOps();
+        pendingPartial = null;
         if (ev.text) {
           specs.push({
             type: 'user',
@@ -119,6 +126,8 @@ export function replaySegments(dir, opts = {}) {
 
       case 'assistant':
         flushInterruptedOps();
+        pendingPartial = null;
+        completedTurns++;
         // The assistant text still carries its da_ops block verbatim, which is what
         // lets the model reason about the results that follow it. If an earlier Gemini
         // turn leaked an unsplit `<ctrl94>`...`<ctrl95>` monologue into `ev.text`,
@@ -137,6 +146,23 @@ export function replaySegments(dir, opts = {}) {
             ...(cleanThinking ? { thinking: cleanThinking } : {}),
           });
         }
+        break;
+
+      case 'assistant-partial':
+        // Recorded on mid-stream error or operator cancel; only kept if no later turn
+        // or retry (`stream-stall-nudge`, `assistant`, or fresh `user`) superseded it.
+        pendingPartial = ev;
+        break;
+
+      case 'empty-turn':
+        pendingPartial = null;
+        completedTurns++;
+        break;
+
+      case 'repetition-stop':
+        // Degenerate repeating output was deliberately aborted so it never enters the ledger.
+        pendingPartial = null;
+        completedTurns++;
         break;
 
       case 'ops':
@@ -171,6 +197,8 @@ export function replaySegments(dir, opts = {}) {
 
       case 'stream-stall-nudge': {
         pendingOps = null;
+        pendingPartial = null;
+        completedTurns++;
         const msg = ev.message || 'stream timeout';
         const errSummary = `stream interrupted (${firstLine(msg)})`;
         if (ev.text) {
@@ -220,6 +248,7 @@ export function replaySegments(dir, opts = {}) {
         break;
 
       case 'operator-shell':
+        pendingPartial = null;
         if (ev.notRun) {
           specs.push({
             type: 'shell',
@@ -240,6 +269,7 @@ export function replaySegments(dir, opts = {}) {
         break;
 
       case 'operator-tx':
+        pendingPartial = null;
         specs.push({
           type: 'op-result',
           label: ev.ok === false
@@ -254,6 +284,7 @@ export function replaySegments(dir, opts = {}) {
 
       case 'context-clear':
         pendingOps = null;
+        pendingPartial = null;
         specs.length = 0;
         break;
 
@@ -266,7 +297,149 @@ export function replaySegments(dir, opts = {}) {
     }
   }
   flushInterruptedOps();
+  recoverUnfinishedStream(dir, specs, { completedTurns, pendingPartial });
   return specs;
+}
+
+/**
+ * Recover a turn that was still streaming (`stream.jsonl` status `open`, or a terminal
+ * `assistant-partial` on crash/cancel) when the previous session ended before an
+ * `assistant` transcript entry was written.
+ *
+ * Without this, a `SIGKILL`, power loss, or network drop mid-turn silently threw away
+ * tens of thousands of tokens of streamed reasoning/text that `StreamLog` already flushed
+ * to disk, leaving the resumed model with an unanswered user turn and zero memory of what
+ * it had just derived.
+ */
+function recoverUnfinishedStream(dir, specs, { completedTurns, pendingPartial }) {
+  // Only recover when the conversation ends on a `user`-role segment waiting on the model.
+  const lastSpec = specs.at(-1);
+  if (specs.length && lastSpec?.role !== 'user') return false;
+
+  const streamTurns = readStream(dir);
+  const tailStream = streamTurns
+    .filter((t) => t.turn > completedTurns && t.status !== 'ok')
+    .at(-1);
+
+  let rawText = '';
+  let rawThinking = '';
+  let status = 'open';
+  let error = null;
+
+  if (tailStream) {
+    const attemptText = tailStream.attemptText ?? tailStream.text ?? '';
+    const attemptThinking = tailStream.attemptThinking ?? tailStream.thinking ?? '';
+    if (attemptText || attemptThinking) {
+      rawText = attemptText;
+      rawThinking = attemptThinking;
+      status = tailStream.status || 'open';
+      error = tailStream.error || null;
+    }
+  }
+  if (!rawText && !rawThinking && pendingPartial && (pendingPartial.text || pendingPartial.thinking)) {
+    rawText = pendingPartial.text || '';
+    rawThinking = pendingPartial.thinking || '';
+    status = pendingPartial.reason || 'interrupted';
+    error = pendingPartial.error || null;
+  }
+  if (!rawText && !rawThinking) return false;
+
+  const split = !rawThinking && rawText ? splitLeakedGeminiText(rawText) : null;
+  const cleanText = split?.leaked ? split.text || '' : rawText;
+  const cleanThinking =
+    rawThinking || (split?.leaked && split.thinking ? split.thinking : '');
+
+  if (!cleanText.trim() && !cleanThinking.trim()) return false;
+
+  const why =
+    status === 'cancelled'
+      ? 'cancelled by operator'
+      : error
+        ? `error: ${firstLine(error)}`
+        : 'process terminated mid-stream';
+
+  const partialBody = cleanText.trim()
+    ? `${cleanText}\n\n[stream interrupted before completion (${why}) — nothing from this partial turn was executed]`
+    : `[turn interrupted during reasoning (${why}; ${cleanThinking.length.toLocaleString()} chars of thinking recovered, no visible text emitted yet) — nothing was executed]`;
+
+  const prosePreview = extract(cleanText).prose || cleanText;
+  specs.push({
+    type: 'assistant',
+    label: firstLine(prosePreview) || 'interrupted stream (recovered)',
+    role: 'assistant',
+    text: partialBody,
+    ...(cleanThinking ? { thinking: cleanThinking } : {}),
+    _recoveredStream: true,
+  });
+  specs.push({
+    type: 'op-result',
+    label: 'stream interrupted',
+    role: 'user',
+    text:
+      `Previous session ended while the turn above was still streaming (${why}). ` +
+      `No \`da_ops\` from that partial turn were executed.`,
+    _recoveredStream: true,
+  });
+  return true;
+}
+
+/**
+ * Restore the persisted Code Mode (`tx`) `state` scratchpad and execution history from a
+ * prior session directory (`tx-state.json` + `operator-tx` / `agent-tx` transcript events).
+ * @param {string} dir
+ * @returns {{state: Record<string, any>, history: object[]}}
+ */
+export function restoreTxSession(dir) {
+  let state = {};
+  try {
+    const raw = fs.readFileSync(path.join(dir, TX_STATE_FILE), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      state = parsed;
+    }
+  } catch {
+    /* session predates tx-state.json or never used tx state */
+  }
+
+  const history = [];
+  let seq = 1;
+  for (const ev of readTranscript(dir)) {
+    if (ev.type === 'operator-tx') {
+      history.push({
+        seq: seq++,
+        ts: ev.ts ? Date.parse(ev.ts) || Date.now() : Date.now(),
+        origin: 'operator',
+        code: ev.code || '',
+        description: ev.description || null,
+        ok: ev.ok !== false,
+        ...(ev.durationMs != null ? { durationMs: ev.durationMs } : {}),
+        ...(ev.opsCount != null ? { opsCount: ev.opsCount } : {}),
+        ...(ev.changes ? { changes: ev.changes } : {}),
+        ...(ev.logs ? { logs: ev.logs } : {}),
+        ...(ev.output !== undefined ? { output: ev.output } : {}),
+        ...(ev.note ? { note: ev.note } : {}),
+        ...(ev.error ? { error: ev.error } : {}),
+      });
+    } else if (ev.type === 'agent-tx') {
+      history.push({
+        seq: seq++,
+        ts: ev.ts ? Date.parse(ev.ts) || Date.now() : Date.now(),
+        origin: 'agent',
+        ...(ev.turn != null ? { turn: ev.turn } : {}),
+        code: ev.code || '',
+        description: ev.description || null,
+        ok: ev.ok !== false,
+        ...(ev.opsCount != null ? { opsCount: ev.opsCount } : {}),
+        ...(ev.changes ? { changes: ev.changes } : {}),
+        ...(ev.logs ? { logs: ev.logs } : {}),
+        ...(ev.output !== undefined ? { output: ev.output } : {}),
+        ...(ev.note ? { note: ev.note } : {}),
+        ...(ev.error ? { error: ev.error } : {}),
+      });
+    }
+  }
+
+  return { state, history: history.slice(-500) };
 }
 
 function firstLine(text) {
@@ -465,7 +638,12 @@ export function restoreLedger(ledger, session, opts = {}) {
       pinned: true,
     });
   }
-  for (const spec of kept.specs) ledger.add(spec);
+  let recoveredStream = false;
+  for (const spec of kept.specs) {
+    const { _recoveredStream, ...clean } = spec;
+    if (_recoveredStream) recoveredStream = true;
+    ledger.add(clean);
+  }
 
   return {
     id: session.id,
@@ -473,6 +651,7 @@ export function restoreLedger(ledger, session, opts = {}) {
     segments: kept.specs.length,
     omitted: kept.omitted,
     calibrated,
+    ...(recoveredStream ? { recoveredStream: true } : {}),
   };
 }
 

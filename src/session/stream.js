@@ -212,14 +212,31 @@ export function readStream(dir) {
     const t = get(typeof ev.turn === 'number' ? ev.turn : 0);
     if (ev.ev === 'start') {
       if (!t.startedAt) t.startedAt = ev.ts;
-      if (ev.attempt) t.attempts = ev.attempt + 1;
+      if (ev.attempt) {
+        t.attempts = ev.attempt + 1;
+        // Track each attempt separately in `attemptText` / `attemptThinking` while keeping
+        // `t.thinking` / `t.text` across retries for `/stream` forensics, so resume only
+        // recovers the final interrupted attempt rather than duplicating discarded retries.
+        t.attemptThinking = '';
+        t.attemptText = '';
+        t.status = 'open';
+        t.stop = null;
+        t.endedAt = null;
+        delete t.error;
+      } else {
+        t.attemptThinking = '';
+        t.attemptText = '';
+      }
     } else if (ev.ev === 'end') {
       t.endedAt = ev.ts;
       t.status = ev.status || 'ok';
       t.stop = ev.stop || null;
       if (ev.error) t.error = ev.error;
     } else if (ev.ch === 'text' || ev.ch === 'thinking') {
-      t[ev.ch] += ev.text || '';
+      const chunk = ev.text || '';
+      t[ev.ch] += chunk;
+      const attemptKey = ev.ch === 'text' ? 'attemptText' : 'attemptThinking';
+      t[attemptKey] = (t[attemptKey] || '') + chunk;
     }
   }
 

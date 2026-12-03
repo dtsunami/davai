@@ -138,8 +138,16 @@ export class Agent extends EventEmitter {
      * @type {{period: number, repeats: number, unit: string, channel: string, turn: number}|null}
      */
     this.degenerate = null;
-    /** Persistent in-memory scratchpad shared across `tx` ops within this session. */
-    this.txState = {};
+    /** Persistent scratchpad shared across `tx` ops (seeded on `--resume` when available). */
+    this.txState =
+      deps.txState && typeof deps.txState === 'object' && !Array.isArray(deps.txState)
+        ? deps.txState
+        : {};
+    if (Array.isArray(deps.txHistory) && deps.txHistory.length) {
+      this.txHistory = deps.txHistory.slice(-500);
+      const maxSeq = this.txHistory.reduce((m, e) => Math.max(m, Number(e?.seq) || 0), 0);
+      this.nextTxSeq = maxSeq + 1;
+    }
     /** How many of each event was emitted, and how many went nowhere. */
     this.eventCounts = {};
     this.unretiredEvents = {};
@@ -353,13 +361,17 @@ export class Agent extends EventEmitter {
       });
       this.log?.event?.('operator-tx', {
         code,
+        ...(description ? { description } : {}),
         ok: true,
+        durationMs,
         opsCount: result.opsCount,
         changes: result.changes,
         logs: result.logs,
         output: result.output,
+        ...(result.note ? { note: result.note } : {}),
         text: ledgerText,
       });
+      this.log?.saveTxState?.(this.txState);
       this.stats.ops += 1;
       this.log?.addOps?.(1);
       return entry;
@@ -1366,12 +1378,14 @@ export class Agent extends EventEmitter {
       sudo: this.sudo,
     });
 
+    let hadCommittedTx = false;
     for (let i = 0; i < ops.length; i++) {
       if (ops[i].op !== 'tx') continue;
       const res = outcome.results?.find((r) => r.index === i);
       const err = outcome.errors?.find((e) => e.index === i);
       if (res?.ok && res.result) {
-        this.#recordTxEntry({
+        hadCommittedTx = true;
+        const txEntry = this.#recordTxEntry({
           origin: 'agent',
           turn: this.stats.turns,
           code: ops[i].code,
@@ -1383,8 +1397,19 @@ export class Agent extends EventEmitter {
           output: res.result.output,
           note: res.result.note || null,
         });
+        this.log?.event?.('agent-tx', {
+          turn: txEntry.turn,
+          code: txEntry.code,
+          ...(txEntry.description ? { description: txEntry.description } : {}),
+          ok: true,
+          opsCount: txEntry.opsCount,
+          changes: txEntry.changes,
+          ...(txEntry.logs?.length ? { logs: txEntry.logs } : {}),
+          ...(txEntry.output !== undefined ? { output: txEntry.output } : {}),
+          ...(txEntry.note ? { note: txEntry.note } : {}),
+        });
       } else if (err || outcome.status !== 'ok') {
-        this.#recordTxEntry({
+        const txEntry = this.#recordTxEntry({
           origin: 'agent',
           turn: this.stats.turns,
           code: ops[i].code,
@@ -1394,8 +1419,16 @@ export class Agent extends EventEmitter {
             err?.message ||
             (outcome.status === 'plan-failed' ? 'batch rejected at plan time' : `batch ${outcome.status}`),
         });
+        this.log?.event?.('agent-tx', {
+          turn: txEntry.turn,
+          code: txEntry.code,
+          ...(txEntry.description ? { description: txEntry.description } : {}),
+          ok: false,
+          error: txEntry.error,
+        });
       }
     }
+    if (hadCommittedTx) this.log?.saveTxState?.(this.txState);
 
     this.stats.ops += ops.length;
     this.log.addOps(ops.length);
