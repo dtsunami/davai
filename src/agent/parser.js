@@ -15,17 +15,33 @@
  * convention still works.
  */
 
-const FENCE = /^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*$/;
+const FENCE = /^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*\r?$/;
 /**
  * Inline `da_ops` fence glued onto the end of a prose/thought line without a newline —
  * e.g. `Let's apply this batch now!```da_ops`. Gemini 4 emits this when a leaked thought
  * boundary abuts the opening fence (`session 169de885f5` / `1104df5220`). Guarded against
- * four-backtick inline markdown (` ````da_ops ```` `) by requiring no closing backtick on
- * the same line.
+ * inline markdown (` ```` ```da_ops ```` `) by checking both trailing backticks and
+ * unclosed CommonMark backtick spans in the prefix.
  */
-const INLINE_DA_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops)[ \t]*$/i;
-const PAYLOAD_OPEN = /^--davai:([A-Za-z0-9_-]+)--[ \t]*$/;
-const PAYLOAD_CLOSE = /^--davai:end--[ \t]*$/;
+const INLINE_DA_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops)[ \t]*\r?$/i;
+const PAYLOAD_OPEN = /^--davai:([A-Za-z0-9_-]+)--[ \t]*\r?$/;
+const PAYLOAD_CLOSE = /^--davai:end--[ \t]*\r?$/;
+
+export function hasUnclosedInlineTicks(prefix) {
+  let openLen = 0;
+  for (let i = 0; i < prefix.length; ) {
+    if (prefix[i] !== '`') {
+      i++;
+      continue;
+    }
+    let k = 1;
+    while (i + k < prefix.length && prefix[i + k] === '`') k++;
+    if (openLen === 0) openLen = k;
+    else if (k === openLen) openLen = 0;
+    i += k;
+  }
+  return openLen > 0;
+}
 
 /**
  * @typedef {object} Block
@@ -54,7 +70,7 @@ export function scanBlocks(text) {
     let inlineFence = false;
     if (!m) {
       const inline = lines[i].match(INLINE_DA_OPS_FENCE);
-      if (inline) {
+      if (inline && !hasUnclosedInlineTicks(inline[1])) {
         prose.push(inline[1]);
         m = [lines[i], '', inline[2], inline[3]];
         inlineFence = true;
@@ -65,9 +81,9 @@ export function scanBlocks(text) {
       }
     }
     const [, indent, fence, lang] = m;
-    const closer = new RegExp(`^[ \\t]*${fence[0]}{${fence.length},}[ \\t]*$`);
+    const closer = new RegExp(`^[ \\t]*${fence[0]}{${fence.length},}[ \\t]*\\r?$`);
     const inlineOpsCloser = new RegExp(
-      `^[ \\t]*(${fence[0]}{${fence.length},})[ \\t]*(\\S.*)$`,
+      `^[ \\t]*(${fence[0]}{${fence.length},})[ \\t]*(\\S.*?)\\r?$`,
     );
     const isOps = lang.toLowerCase() === 'da_ops';
     const start = i;
@@ -81,7 +97,8 @@ export function scanBlocks(text) {
     // mid-JSON and the batch dies with a parse error the model cannot diagnose.
     let inPayload = false;
     while (i < lines.length) {
-      const line = lines[i].startsWith(indent) ? lines[i].slice(indent.length) : lines[i];
+      const rawLine = lines[i].replace(/\r$/, '');
+      const line = rawLine.startsWith(indent) ? rawLine.slice(indent.length) : rawLine;
       if (isOps) {
         if (!inPayload && PAYLOAD_OPEN.test(line)) inPayload = true;
         else if (inPayload && PAYLOAD_CLOSE.test(line)) inPayload = false;
@@ -269,7 +286,7 @@ export function parseDaOps(body) {
 export function extract(text) {
   const { blocks, prose } = scanBlocks(text);
   const opBlocks = blocks.filter((b) => b.kind === 'da_ops');
-  const artifacts = blocks.filter((b) => b.kind === 'artifact');
+  const artifacts = blocks.filter((b) => b.kind === 'artifact' && !(b.unterminated && !b.body.trim()));
 
   if (!opBlocks.length) {
     return { ops: null, parseError: null, artifacts, prose, recovered: null };

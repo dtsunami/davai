@@ -242,6 +242,76 @@ describe('extract', () => {
     expect(out.ops).toBeNull();
     expect(out.artifacts).toEqual([]);
     expect(out.prose).toBe(proseOnly);
+
+    // Even if truncated mid-span before the closing ````, an unclosed 4-backtick span stays prose.
+    const truncatedInline = 'In markdown, open the block with ```` ```da_ops';
+    expect(extract(truncatedInline).ops).toBeNull();
+  });
+
+  it('recovers inline ```da_ops even after a closed ```` ``` ```` span earlier on the same line', () => {
+    const turn = [
+      'Avoid closing ```` ``` ```` early! Let us run it now!```da_ops',
+      '{"ops":[{"op":"read","path":"a.js"}]}',
+      '```',
+    ].join('\n');
+    const out = extract(turn);
+    expect(out.parseError).toBeNull();
+    expect(out.ops).toEqual([{ op: 'read', path: 'a.js' }]);
+    expect(out.artifacts).toEqual([]);
+  });
+
+  it('handles CRLF line endings across da_ops fences and payload markers', () => {
+    const crlf = [
+      'Checking logs.\r',
+      '```da_ops\r',
+      '{"ops":[{"op":"write","path":"a.txt","text":"@1"}]}\r',
+      '--davai:1--\r',
+      'hello\r',
+      'world\r',
+      '--davai:end--\r',
+      '```\r',
+    ].join('\n');
+    const out = extract(crlf);
+    expect(out.parseError).toBeNull();
+    expect(out.ops).toEqual([{ op: 'write', path: 'a.txt', text: 'hello\nworld' }]);
+  });
+
+  it('ignores an empty unterminated trailing fence instead of registering a 0-byte artifact', () => {
+    const out = extract('Some prose before a cut-off fence.\n```');
+    expect(out.ops).toBeNull();
+    expect(out.artifacts).toEqual([]);
+  });
+
+  it('keeps renderMarkdown and createOpsFilter aligned on inline da_ops fences and nested payload fences', async () => {
+    const { renderMarkdown, stripAnsi } = await import('../src/ui/markdown.js');
+    const { createOpsFilter } = await import('../src/headless.js');
+
+    const turn = [
+      'Writing guide now!```da_ops',
+      '{"ops":[{"op":"write","path":"OPD.md","text":"@1"}]}',
+      '--davai:1--',
+      '# Title',
+      '```python',
+      '# comment inside payload',
+      'x = 1',
+      '```',
+      '--davai:end--',
+      '```Done writing.',
+    ].join('\n');
+
+    const rendered = stripAnsi(renderMarkdown(turn, { syntax: false }));
+    expect(rendered).toContain('Writing guide now!');
+    expect(rendered).toContain('─── da_ops ───');
+    expect(rendered).not.toContain('─── ───');
+    expect(rendered).toContain('Done writing.');
+
+    let headlessOut = '';
+    const filter = createOpsFilter((s) => {
+      headlessOut += s;
+    });
+    filter.write(`${turn}\n`);
+    filter.reset();
+    expect(headlessOut).toBe('Writing guide now!\nDone writing.\n');
   });
 
   // gemini-4-hydrogen (`session 00353ba416` turns 19, 24, 25): glued `{% endraw %}` or

@@ -6,6 +6,7 @@
  * inline code, bold, headings and list bullets.
  */
 import { highlight, supportsLanguage } from 'cli-highlight';
+import { hasUnclosedInlineTicks as hasUnclosedTicks } from '../agent/parser.js';
 import { glyphs } from './theme.js';
 
 const ESC = '\u001b';
@@ -23,15 +24,33 @@ export function renderMarkdown(text, { syntax = true } = {}) {
   const lines = text.replace(/\r\n?/g, '\n').replace(/\t/g, '  ').split('\n');
   const out = [];
   let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
   let fenceLang = '';
+  let inPayload = false;
   let buffer = [];
+
+  const openFence = (marker, lang) => {
+    inFence = true;
+    fenceChar = marker[0];
+    fenceLen = marker.length;
+    fenceLang = lang || '';
+    inPayload = false;
+    out.push(DIM + '─'.repeat(3) + (fenceLang ? ` ${fenceLang} ` : ' ') + '─'.repeat(3) + RESET);
+  };
 
   const flushFence = () => {
     const code = buffer.join('\n');
     buffer = [];
-    if (syntax && fenceLang && supportsLanguage(fenceLang)) {
+    const lang = fenceLang;
+    inFence = false;
+    fenceChar = '';
+    fenceLen = 0;
+    fenceLang = '';
+    inPayload = false;
+    if (syntax && lang && supportsLanguage(lang)) {
       try {
-        out.push(highlight(code, { language: fenceLang, ignoreIllegals: true }));
+        out.push(highlight(code, { language: lang, ignoreIllegals: true }));
         return;
       } catch {
         /* fall through to plain */
@@ -40,27 +59,57 @@ export function renderMarkdown(text, { syntax = true } = {}) {
     out.push(DIM + code + RESET);
   };
 
-  for (const line of lines) {
-    const fence = line.match(/^\s*```\s*([\w+-]*)\s*$/);
-    if (fence) {
-      if (inFence) {
-        flushFence();
-        inFence = false;
-        fenceLang = '';
-      } else {
-        inFence = true;
-        fenceLang = fence[1] || '';
-        out.push(DIM + '─'.repeat(3) + (fenceLang ? ` ${fenceLang} ` : ' ') + '─'.repeat(3) + RESET);
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    if (!inFence) {
+      const open = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*$/);
+      if (open) {
+        openFence(open[1], open[2]);
+        continue;
       }
+      const inlineOps = line.match(/^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops)[ \t]*$/i);
+      if (inlineOps && !hasUnclosedTicks(inlineOps[1])) {
+        out.push(inline(inlineOps[1]));
+        openFence(inlineOps[2], inlineOps[3]);
+        continue;
+      }
+      out.push(inline(line));
       continue;
     }
 
-    if (inFence) {
-      buffer.push(line);
-      continue;
+    const isOps = fenceLang.toLowerCase() === 'da_ops';
+    if (isOps) {
+      if (!inPayload && /^--davai:[A-Za-z0-9_-]+--[ \t]*$/.test(line)) inPayload = true;
+      else if (inPayload && /^--davai:end--[ \t]*$/.test(line)) inPayload = false;
     }
 
-    out.push(inline(line));
+    if (!inPayload) {
+      const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
+      if (closeRe.test(line)) {
+        flushFence();
+        continue;
+      }
+      if (isOps && buffer.length > 0) {
+        const inlineClose = line.match(
+          new RegExp(`^[ \\t]*(${fenceChar}{${fenceLen},})[ \\t]*(\\S.*)$`),
+        );
+        if (inlineClose) {
+          const prevTrim = buffer[buffer.length - 1].trim();
+          if (
+            /^--davai:end--[ \t]*$/.test(prevTrim) ||
+            prevTrim.endsWith('}') ||
+            prevTrim.endsWith(']')
+          ) {
+            flushFence();
+            lines[idx] = inlineClose[2];
+            idx--;
+            continue;
+          }
+        }
+      }
+    }
+
+    buffer.push(line);
   }
 
   if (inFence) flushFence();

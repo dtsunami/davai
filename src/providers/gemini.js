@@ -3,6 +3,7 @@
  * `parts`, `inlineData` for images and video, and the system prompt as its own field.
  */
 import { GoogleGenAI } from '@google/genai';
+import { hasUnclosedInlineTicks } from '../agent/parser.js';
 import { wrapError } from './base.js';
 import { iterateWithIdleTimeout } from './watchdog.js';
 
@@ -55,10 +56,21 @@ function couldBeLeakedHeader(buf) {
   return LEAKED_PREFIX_TOKENS.some((tok) => tok.startsWith(core));
 }
 
+const CODE_RECEIVERS = new Set([
+  'self', 'this', 'cls', 'super', 'ctx', 'cfg', 'req', 'res', 'err', 'op', 'ops',
+  'el', 'ev', 'fn', 'db', 'fs', 'os', 'io', 'np', 'pd', 'nn', 'tf', 'pkg', 'mod',
+  'std', 'sys', 'win', 'doc', 'app', 'ui', 'bus', 'log', 'tx', 're', 'ast', 'url',
+  'uri', 'path', 'http', 'https', 'zlib', 'util', 'crypto', 'stream', 'events',
+  'process', 'console', 'window', 'document', 'global', 'Math', 'JSON', 'Object',
+  'Array', 'String', 'Number', 'Boolean', 'Promise', 'Error', 'Buffer', 'Symbol',
+  'Reflect', 'Proxy', 'Intl', 'React', 'Modal', 'modal', 'torch', 'Journal',
+  'Sandbox', 'Ledger',
+]);
+
 /**
  * Find the first real `da_ops` opening fence inside a leaked thought buffer — either on
  * its own line (`\n```da_ops\n`) or glued onto the end of the final thought sentence when
- * `<ctrl95>` was stripped (`...let's run it!```da_ops\n`). Skips 4-backtick inline code.
+ * `<ctrl95>` was stripped (`...let's run it!```da_ops\n`). Skips inline code spans.
  *
  * @param {string} s
  * @param {{allowEof?: boolean}} [opts]
@@ -71,7 +83,7 @@ function findDaOpsFenceSeam(s, { allowEof = false } = {}) {
   let m;
   while ((m = re.exec(s.slice(offset))) !== null) {
     const absIdx = offset + m.index;
-    if (m[1].includes('````')) {
+    if (hasUnclosedInlineTicks(m[1])) {
       offset = absIdx + m[0].length;
       continue;
     }
@@ -88,26 +100,43 @@ function findDaOpsFenceSeam(s, { allowEof = false } = {}) {
 /**
  * Find where Gemini's `<ctrl95>` (end-of-thought) control token was stripped with zero
  * whitespace between the end of the internal monologue and the start of the visible
- * prose reply (e.g. `...for the operator.Yes — ...` or `...(`P2_BLENDER_OK`)**.**P2...`).
+ * prose reply (e.g. `...for the operator.Yes — ...`, `...and dense.### 1. Read...`, or
+ * `...(`P2_BLENDER_OK`)**.**P2...`).
  *
- * Scans outside fenced code blocks and inline backtick spans so `a.b` or `TexCoord.Object`
- * never false-trigger.
+ * Scans outside fenced code blocks and matched-length inline backtick spans, and skips
+ * dotted code identifiers like `Modal.Dict`, `cfg.Provider`, or `React.StrictMode`.
  */
 function findProseGlueOutsideCode(s, { requireLookahead = true } = {}) {
-  let inFence = false;
-  let inInlineCode = false;
+  let fenceLen = 0;
+  let inlineTickLen = 0;
   for (let i = 0; i < s.length; i++) {
-    if ((i === 0 || s[i - 1] === '\n') && s.startsWith('```', i)) {
-      inFence = !inFence;
-      i += 2;
+    if (inlineTickLen === 0 && (i === 0 || s[i - 1] === '\n')) {
+      let ws = i;
+      while (ws < s.length && (s[ws] === ' ' || s[ws] === '\t')) ws++;
+      if (s.startsWith('```', ws)) {
+        let k = 3;
+        while (ws + k < s.length && s[ws + k] === '`') k++;
+        if (fenceLen === 0) fenceLen = k;
+        else if (k >= fenceLen) fenceLen = 0;
+        i = ws + k - 1;
+        continue;
+      }
+    }
+    if (fenceLen > 0) continue;
+
+    if (s[i] === '\n' && s[i + 1] === '\n') {
+      inlineTickLen = 0;
       continue;
     }
-    if (inFence) continue;
     if (s[i] === '`') {
-      inInlineCode = !inInlineCode;
+      let k = 1;
+      while (i + k < s.length && s[i + k] === '`') k++;
+      if (inlineTickLen === 0) inlineTickLen = k;
+      else if (k === inlineTickLen) inlineTickLen = 0;
+      i += k - 1;
       continue;
     }
-    if (inInlineCode) continue;
+    if (inlineTickLen > 0) continue;
 
     const ch = s[i];
     if (ch === '.' || ch === '!' || ch === '?') {
@@ -117,11 +146,28 @@ function findProseGlueOutsideCode(s, { requireLookahead = true } = {}) {
       // Skip single-letter initials / abbreviations like `e.g.` or `U.S.`
       if (ch === '.' && /[A-Z]/.test(prev) && !/[a-z)`*"]/.test(prev)) continue;
 
-      const rest = s.slice(i + 1, i + 16);
+      const rest = s.slice(i + 1, i + 20);
       if (requireLookahead && rest.length < 6) continue;
-      if (/^(?:[A-Z][a-z —–-]|I |\*\*[A-Z0-9`]|#{1,4} [A-Z])/.test(rest)) {
-        return i + 1;
+      if (
+        !/^(?:[A-Z][a-z —–-]|I |\*\*[A-Z0-9`]|#{1,6} [A-Z0-9`*"]|[1-9]\. (?:\*\*|[A-Z`])|- (?:\*\*|[A-Z][a-z]))/.test(
+          rest,
+        )
+      ) {
+        continue;
       }
+
+      // Guard `ident.Member` dotted code references written without backticks inside
+      // reasoning (`Modal.Dict`, `cfg.Provider`, `React.StrictMode`, `model_specs.Spec`).
+      if (ch === '.' && /^[A-Z][a-z]/.test(rest)) {
+        const afterWord = s.slice(i + 1, i + 40).match(/^[A-Za-z0-9_]+/)?.[0] || '';
+        if (requireLookahead && i + 1 + afterWord.length >= s.length) continue;
+        const nextCh = s[i + 1 + afterWord.length] || '';
+        if (/[a-z0-9][A-Z]|[0-9_]/.test(afterWord) || /[([./\\]/.test(nextCh)) continue;
+        const beforeToken = s.slice(Math.max(0, i - 40), i).match(/[A-Za-z0-9_.$]+$/)?.[0] || '';
+        if (/[_.$0-9]|[a-z][A-Z]/.test(beforeToken) || CODE_RECEIVERS.has(beforeToken)) continue;
+      }
+
+      return i + 1;
     }
   }
   return -1;

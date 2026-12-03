@@ -577,4 +577,68 @@ describe('createGemini thinking enforcement and leaked-prefix stripping', () => 
     );
     expect(hist.text.trim()).toBe('```da_ops\n{"ops":[]}\n```');
   });
+
+  it('splits leaked sthought before numbered markdown headings (`### 1. ...`) without false-splitting on dotted code (`Modal.Dict`, `cfg.Provider`, ```` ``` ````)', async () => {
+    const { createGemini, splitLeakedGeminiText } = await import('../src/providers/gemini.js');
+    const rawTurn =
+      'sthought\n' +
+      'Check Modal.Dict, cfg.Provider, React.StrictMode, and model_specs.Spec first. ' +
+      'Make sure Ripple did not close ```` ``` ```` before `--baffle:LIMITER_JS--`. ' +
+      'Keep prose direct, technical, and dense.### 1. Read on Your Active Run\n\n' +
+      'Clean visible answer.';
+
+    const split = splitLeakedGeminiText(rawTurn);
+    expect(split.leaked).toBe(true);
+    expect(split.thinking).toContain('Check Modal.Dict, cfg.Provider');
+    expect(split.thinking).toContain('Keep prose direct, technical, and dense.');
+    expect(split.text).toBe('### 1. Read on Your Active Run\n\nClean visible answer.');
+
+    // Also test streaming across mid-identifier chunk boundaries (`Modal.Di` + `ct...`)
+    // and inline `da_ops` after a closed ```` ``` ```` span on the same line.
+    const fakeClient = {
+      models: {
+        async generateContentStream() {
+          return (async function* () {
+            yield { candidates: [{ content: { parts: [{ text: 'sthought\nCheck Modal.Di' }] } }] };
+            yield {
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text:
+                          'ct and ```` ``` ```` handling!```da_ops\n' +
+                          '{"ops":[{"op":"list","path":"src"}]}\n```',
+                      },
+                    ],
+                  },
+                  finishReason: 'STOP',
+                },
+              ],
+            };
+          })();
+        },
+      },
+    };
+
+    const g = createGemini({
+      apiKey: 'AIza-fake',
+      model: 'gemini-4-carbon',
+      maxTokens: 4096,
+      thinkingVisible: true,
+      client: fakeClient,
+    });
+    const events = await collect(
+      g.send({
+        system: 'SYS',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'go' }] }],
+      }),
+    );
+    expect(events.filter((e) => e.t === 'thinking').map((e) => e.delta).join('').trim()).toBe(
+      'Check Modal.Dict and ```` ``` ```` handling!',
+    );
+    expect(events.filter((e) => e.t === 'text').map((e) => e.delta).join('')).toBe(
+      '```da_ops\n{"ops":[{"op":"list","path":"src"}]}\n```',
+    );
+  });
 });

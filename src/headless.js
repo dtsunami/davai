@@ -4,6 +4,7 @@
  * This is what makes the harness CI-testable and pipeable:
  *   echo "fix the types" | davai --print
  */
+import { hasUnclosedInlineTicks as hasUnclosedTicks } from './agent/parser.js';
 import { createSession } from './session/bootstrap.js';
 
 /**
@@ -194,17 +195,63 @@ export async function runHeadless(input, opts = {}) {
 export function createOpsFilter(out) {
   let pending = '';
   let inOps = false;
+  let fenceChar = '`';
+  let fenceLen = 3;
+  let inPayload = false;
+  let lastOpsLine = '';
 
-  const handleLine = (line) => {
+  const handleLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, '');
     if (!inOps) {
-      if (/^\s*```\s*da_ops\s*$/i.test(line)) {
+      const open = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*da_ops[ \t]*$/i);
+      if (open) {
         inOps = true;
+        fenceChar = open[1][0];
+        fenceLen = open[1].length;
+        inPayload = false;
+        lastOpsLine = '';
         return;
       }
-      out(line + '\n');
-    } else if (/^\s*```\s*$/.test(line)) {
-      inOps = false;
+      const inline = line.match(/^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*da_ops[ \t]*$/i);
+      if (inline && !hasUnclosedTicks(inline[1])) {
+        out(inline[1] + '\n');
+        inOps = true;
+        fenceChar = inline[2][0];
+        fenceLen = inline[2].length;
+        inPayload = false;
+        lastOpsLine = '';
+        return;
+      }
+      out(rawLine + '\n');
+      return;
     }
+
+    if (!inPayload && /^--davai:[A-Za-z0-9_-]+--[ \t]*$/.test(line)) {
+      inPayload = true;
+    } else if (inPayload && /^--davai:end--[ \t]*$/.test(line)) {
+      inPayload = false;
+    } else if (!inPayload) {
+      if (new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`).test(line)) {
+        inOps = false;
+        return;
+      }
+      const inlineClose = line.match(
+        new RegExp(`^[ \\t]*(${fenceChar}{${fenceLen},})[ \\t]*(\\S.*)$`),
+      );
+      if (inlineClose) {
+        const prevTrim = lastOpsLine.trim();
+        if (
+          /^--davai:end--[ \t]*$/.test(prevTrim) ||
+          prevTrim.endsWith('}') ||
+          prevTrim.endsWith(']')
+        ) {
+          inOps = false;
+          handleLine(inlineClose[2]);
+          return;
+        }
+      }
+    }
+    lastOpsLine = line;
   };
 
   return {
