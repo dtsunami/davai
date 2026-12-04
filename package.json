@@ -4,7 +4,8 @@
   "description": "Agentic CLI REPL for engineering work. Multi-provider, da_ops protocol, no tool-calling.",
   "type": "module",
   "bin": {
-    "davai": "./bin/davai.js"
+    "davai": "./bin/davai.js",
+    "davai-modal": "./bin/davai-modal.js"
   },
   "engines": {
     "node": ">=22"
@@ -13,7 +14,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "eslint src test bin eslint.config.js",
-    "start": "node ./bin/davai.js"
+    "start": "node ./bin/davai.js",
+    "modal": "node ./bin/davai-modal.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.71.0",
