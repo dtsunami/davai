@@ -23,9 +23,9 @@ const FENCE = /^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*\r?$/;
  * inline markdown (` ```` ```da_ops ```` `) by checking both trailing backticks and
  * unclosed CommonMark backtick spans in the prefix.
  */
-const INLINE_DA_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops)[ \t]*\r?$/i;
-const PAYLOAD_OPEN = /^--davai:([A-Za-z0-9_-]+)--[ \t]*\r?$/;
-const PAYLOAD_CLOSE = /^--davai:end--[ \t]*\r?$/;
+const INLINE_DA_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops|bf_ops)[ \t]*\r?$/i;
+const PAYLOAD_OPEN = /^[ \t]*--(davai|baffle):([A-Za-z0-9_.-]+)--[ \t]*\r?$/;
+const payloadCloseFor = (ns) => new RegExp(`^[ \\t]*--${ns}:end--[ \\t]*\\r?$`);
 
 export function hasUnclosedInlineTicks(prefix) {
   let openLen = 0;
@@ -85,25 +85,30 @@ export function scanBlocks(text) {
     const inlineOpsCloser = new RegExp(
       `^[ \\t]*(${fence[0]}{${fence.length},})[ \\t]*(\\S.*?)\\r?$`,
     );
-    const isOps = lang.toLowerCase() === 'da_ops';
+    const lowerLang = lang.toLowerCase();
+    const isOps = lowerLang === 'da_ops' || lowerLang === 'bf_ops';
     const start = i;
     const body = [];
     i++;
     let closed = false;
     let inlineCloseFence = false;
     // Payload blocks are verbatim by definition, so a ``` inside one is content, not
-    // the end of the da_ops block. Without this, writing any file that itself contains
-    // a fenced code block (a README, this very protocol doc) truncates the envelope
-    // mid-JSON and the batch dies with a parse error the model cannot diagnose.
-    let inPayload = false;
+    // the end of the da_ops block. Track which alias namespace (`davai` vs `baffle`)
+    // opened the block so editing a file containing the sibling namespace's `:end--`
+    // never closes the outer payload prematurely.
+    let activePayloadNs = null;
     while (i < lines.length) {
       const rawLine = lines[i].replace(/\r$/, '');
       const line = rawLine.startsWith(indent) ? rawLine.slice(indent.length) : rawLine;
       if (isOps) {
-        if (!inPayload && PAYLOAD_OPEN.test(line)) inPayload = true;
-        else if (inPayload && PAYLOAD_CLOSE.test(line)) inPayload = false;
+        if (!activePayloadNs) {
+          const om = line.match(PAYLOAD_OPEN);
+          if (om && om[2] !== 'end') activePayloadNs = om[1];
+        } else if (payloadCloseFor(activePayloadNs).test(line)) {
+          activePayloadNs = null;
+        }
       }
-      if (!inPayload && closer.test(lines[i])) {
+      if (!activePayloadNs && closer.test(lines[i])) {
         closed = true;
         i++;
         break;
@@ -112,11 +117,15 @@ export function scanBlocks(text) {
       // closing fence of a `da_ops` block without a newline (` ```{% endraw %} ` or
       // ` ```phenomenal! `), recognize the close once the block has a complete envelope
       // or closed payload, and feed the trailing text back to the outer prose scanner.
-      if (isOps && !inPayload && body.length > 0) {
+      if (isOps && !activePayloadNs && body.length > 0) {
         const inlineClose = lines[i].match(inlineOpsCloser);
         if (inlineClose) {
           const prevTrim = body[body.length - 1].trim();
-          if (PAYLOAD_CLOSE.test(prevTrim) || prevTrim.endsWith('}') || prevTrim.endsWith(']')) {
+          if (
+            /^--(?:davai|baffle):end--$/.test(prevTrim) ||
+            prevTrim.endsWith('}') ||
+            prevTrim.endsWith(']')
+          ) {
             closed = true;
             inlineCloseFence = true;
             lines[i] = inlineClose[2];
@@ -161,17 +170,19 @@ function splitPayloads(body) {
   let i = 0;
   while (i < lines.length) {
     const open = lines[i].match(PAYLOAD_OPEN);
-    if (!open) {
+    if (!open || open[2] === 'end') {
       envelope.push(lines[i]);
       i++;
       continue;
     }
-    const id = open[1];
+    const ns = open[1];
+    const id = open[2];
+    const closeRe = payloadCloseFor(ns);
     const content = [];
     i++;
     let closed = false;
     while (i < lines.length) {
-      if (PAYLOAD_CLOSE.test(lines[i])) {
+      if (closeRe.test(lines[i])) {
         closed = true;
         i++;
         break;
@@ -181,7 +192,7 @@ function splitPayloads(body) {
     }
     if (!closed) {
       throw new ParseError(
-        `payload block --davai:${id}-- is never closed with --davai:end--`,
+        `payload block --${ns}:${id}-- is never closed with --${ns}:end--`,
       );
     }
     payloads.set(id, content.join('\n'));
@@ -215,15 +226,22 @@ function parseEnvelope(text) {
 /** Resolve "@1" style references against the payload map, recursively over the op. */
 function resolveRefs(value, payloads, seen) {
   if (typeof value === 'string') {
-    const m = value.match(/^@([A-Za-z0-9_-]+)$/);
+    if (value.startsWith('@vault:') || value.startsWith('@sym:')) {
+      return value;
+    }
+    const m = value.match(/^@([A-Za-z0-9_.-]+)$/);
     if (m) {
-      if (!payloads.has(m[1])) {
-        throw new ParseError(
-          `op references payload "@${m[1]}" but no --davai:${m[1]}-- block is present`,
-        );
+      const id = m[1];
+      if (!payloads.has(id)) {
+        if (!id.includes('.') || payloads.size > 0 || /^\d/.test(id)) {
+          throw new ParseError(
+            `op references payload "@${id}" but no --davai:${id}-- block is present`,
+          );
+        }
+        return value;
       }
-      seen.add(m[1]);
-      return payloads.get(m[1]);
+      seen.add(id);
+      return payloads.get(id);
     }
     return value;
   }

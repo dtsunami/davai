@@ -35,6 +35,7 @@ OPTIONS
       --sessions         list recent sessions
       --resume [id]      rebuild context from a past session; id may be a prefix
       --config           show resolved configuration
+      --baffle [url]     connect to an active baffle serve E2EE Modal open-weights bridge
       --modal [args...]  provision or attach to a Linux davai session on Modal
       --accept-prompts   start even if a prompt override was forked from an older davai
   -h, --help             this text
@@ -143,6 +144,11 @@ export function parseArgs(argv) {
       case '--config':
         out.showConfig = true;
         break;
+      case '--baffle':
+        // Optional http(s):// bridge URL; bare `--baffle` reads ~/.baffle/active_bridge.json
+        // (defaulting to http://127.0.0.1:8090/v1) so trailing words stay prompt text!
+        out.baffle = /^https?:\/\//i.test(argv[i + 1] || '') ? next() : true;
+        break;
       case '--modal':
         // Everything after `--modal` belongs to the Modal Linux sub-CLI (`up`, `ls`,
         // `shell`, `exec`, `down`, `--gpu`, `-d`, `--help`, ...).
@@ -164,8 +170,10 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
 
   if (args.modal) {
+    const modalArgs =
+      args.baffle && !args.modal.includes('--baffle') ? [...args.modal, '--baffle'] : args.modal;
     const { runModalCli } = await import('../src/modal/launcher.js');
-    return runModalCli(args.modal);
+    return runModalCli(modalArgs);
   }
 
   if (args.help) {
@@ -175,6 +183,14 @@ async function main() {
   if (args.version) {
     process.stdout.write(`${pkg.version}\n`);
     return 0;
+  }
+
+  if (args.baffle) {
+    const { resolveBaffleOverrides } = await import('../src/config/baffle.js');
+    args.overrides = await resolveBaffleOverrides({
+      baffleArg: args.baffle,
+      existingOverrides: args.overrides,
+    });
   }
 
   if (args.listSessions) {

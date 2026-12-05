@@ -27,7 +27,7 @@ export function renderMarkdown(text, { syntax = true } = {}) {
   let fenceChar = '';
   let fenceLen = 0;
   let fenceLang = '';
-  let inPayload = false;
+  let activePayloadNs = null;
   let buffer = [];
 
   const openFence = (marker, lang) => {
@@ -35,7 +35,7 @@ export function renderMarkdown(text, { syntax = true } = {}) {
     fenceChar = marker[0];
     fenceLen = marker.length;
     fenceLang = lang || '';
-    inPayload = false;
+    activePayloadNs = null;
     out.push(DIM + '─'.repeat(3) + (fenceLang ? ` ${fenceLang} ` : ' ') + '─'.repeat(3) + RESET);
   };
 
@@ -47,7 +47,7 @@ export function renderMarkdown(text, { syntax = true } = {}) {
     fenceChar = '';
     fenceLen = 0;
     fenceLang = '';
-    inPayload = false;
+    activePayloadNs = null;
     if (syntax && lang && supportsLanguage(lang)) {
       try {
         out.push(highlight(code, { language: lang, ignoreIllegals: true }));
@@ -67,7 +67,7 @@ export function renderMarkdown(text, { syntax = true } = {}) {
         openFence(open[1], open[2]);
         continue;
       }
-      const inlineOps = line.match(/^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops)[ \t]*$/i);
+      const inlineOps = line.match(/^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops|bf_ops)[ \t]*$/i);
       if (inlineOps && !hasUnclosedTicks(inlineOps[1])) {
         out.push(inline(inlineOps[1]));
         openFence(inlineOps[2], inlineOps[3]);
@@ -77,13 +77,18 @@ export function renderMarkdown(text, { syntax = true } = {}) {
       continue;
     }
 
-    const isOps = fenceLang.toLowerCase() === 'da_ops';
+    const lowerLang = fenceLang.toLowerCase();
+    const isOps = lowerLang === 'da_ops' || lowerLang === 'bf_ops';
     if (isOps) {
-      if (!inPayload && /^--davai:[A-Za-z0-9_-]+--[ \t]*$/.test(line)) inPayload = true;
-      else if (inPayload && /^--davai:end--[ \t]*$/.test(line)) inPayload = false;
+      if (!activePayloadNs) {
+        const om = line.match(/^--(davai|baffle):([A-Za-z0-9_-]+)--[ \t]*$/);
+        if (om && om[2] !== 'end') activePayloadNs = om[1];
+      } else if (new RegExp(`^--${activePayloadNs}:end--[ \\t]*$`).test(line)) {
+        activePayloadNs = null;
+      }
     }
 
-    if (!inPayload) {
+    if (!activePayloadNs) {
       const closeRe = new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`);
       if (closeRe.test(line)) {
         flushFence();
@@ -96,7 +101,7 @@ export function renderMarkdown(text, { syntax = true } = {}) {
         if (inlineClose) {
           const prevTrim = buffer[buffer.length - 1].trim();
           if (
-            /^--davai:end--[ \t]*$/.test(prevTrim) ||
+            /^--(?:davai|baffle):end--[ \t]*$/.test(prevTrim) ||
             prevTrim.endsWith('}') ||
             prevTrim.endsWith(']')
           ) {

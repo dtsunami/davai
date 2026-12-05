@@ -197,28 +197,28 @@ export function createOpsFilter(out) {
   let inOps = false;
   let fenceChar = '`';
   let fenceLen = 3;
-  let inPayload = false;
+  let activePayloadNs = null;
   let lastOpsLine = '';
 
   const handleLine = (rawLine) => {
     const line = rawLine.replace(/\r$/, '');
     if (!inOps) {
-      const open = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*da_ops[ \t]*$/i);
+      const open = line.match(/^[ \t]*(`{3,}|~{3,})[ \t]*(?:da_ops|bf_ops)[ \t]*$/i);
       if (open) {
         inOps = true;
         fenceChar = open[1][0];
         fenceLen = open[1].length;
-        inPayload = false;
+        activePayloadNs = null;
         lastOpsLine = '';
         return;
       }
-      const inline = line.match(/^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*da_ops[ \t]*$/i);
+      const inline = line.match(/^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(?:da_ops|bf_ops)[ \t]*$/i);
       if (inline && !hasUnclosedTicks(inline[1])) {
         out(inline[1] + '\n');
         inOps = true;
         fenceChar = inline[2][0];
         fenceLen = inline[2].length;
-        inPayload = false;
+        activePayloadNs = null;
         lastOpsLine = '';
         return;
       }
@@ -226,11 +226,20 @@ export function createOpsFilter(out) {
       return;
     }
 
-    if (!inPayload && /^--davai:[A-Za-z0-9_-]+--[ \t]*$/.test(line)) {
-      inPayload = true;
-    } else if (inPayload && /^--davai:end--[ \t]*$/.test(line)) {
-      inPayload = false;
-    } else if (!inPayload) {
+    if (!activePayloadNs) {
+      const om = line.match(/^--(davai|baffle):([A-Za-z0-9_-]+)--[ \t]*$/);
+      if (om && om[2] !== 'end') {
+        activePayloadNs = om[1];
+        lastOpsLine = line;
+        return;
+      }
+    } else if (new RegExp(`^--${activePayloadNs}:end--[ \\t]*$`).test(line)) {
+      activePayloadNs = null;
+      lastOpsLine = line;
+      return;
+    }
+
+    if (!activePayloadNs) {
       if (new RegExp(`^[ \\t]*${fenceChar}{${fenceLen},}[ \\t]*$`).test(line)) {
         inOps = false;
         return;
@@ -241,7 +250,7 @@ export function createOpsFilter(out) {
       if (inlineClose) {
         const prevTrim = lastOpsLine.trim();
         if (
-          /^--davai:end--[ \t]*$/.test(prevTrim) ||
+          /^--(?:davai|baffle):end--[ \t]*$/.test(prevTrim) ||
           prevTrim.endsWith('}') ||
           prevTrim.endsWith(']')
         ) {

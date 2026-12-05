@@ -200,6 +200,7 @@ def build_davai_image() -> modal.Image:
             "ln -sf /usr/bin/fdfind /usr/local/bin/fd || true",
             "mkdir -p /opt/davai /workspace",
         )
+        .pip_install("pynacl>=1.5.0", "httpx>=0.27.0")
         .env(
             {
                 "LANG": "en_US.UTF-8",
@@ -220,7 +221,7 @@ def build_davai_image() -> modal.Image:
         img = img.run_commands("cd /opt/davai && npm install --omit=dev --no-audit --no-fund")
 
     # Layer 3: Copy davai runtime source (fast rebuild on local edits).
-    for sub in ("bin", "src", "docs"):
+    for sub in ("bin", "src", "docs", "scripts"):
         src_dir = DAVAI_ROOT / sub
         if src_dir.is_dir():
             img = img.add_local_dir(src_dir, f"/opt/davai/{sub}", copy=True)
@@ -273,6 +274,15 @@ set -g status-style "bg=#111827,fg=#9ca3af"
 set -g status-left "#[fg=#38bdf8,bold] modal:davai #[default] "
 set -g status-right "#[fg=#6b7280]Ctrl+B n: bash/davai · Ctrl+B d: detach "
 EOF
+
+# If `--baffle` attached a Modal E2EE GPU worker, start the container-local 127.0.0.1:8090 E2EE proxy!
+if [ -n "${DAVAI_BAFFLE_WORKER_URL:-}" ] && [ -n "${DAVAI_BAFFLE_PUBKEY:-}" ]; then
+  python3 /opt/davai/scripts/baffle_e2ee_proxy.py >/tmp/baffle_e2ee_proxy.log 2>&1 &
+  for _ in $(seq 1 20); do
+    if curl -sf http://127.0.0.1:8090/health >/dev/null 2>&1; then break; fi
+    sleep 0.2
+  done
+fi
 
 # Build davai launch command inside tmux window 0 (`davai`), keeping window open on exit.
 DAVAI_CMD="davai --web --host 0.0.0.0 --port 7878 ${DAVAI_MODAL_EXTRA_ARGS:-}"
@@ -491,6 +501,30 @@ def cmd_up(args: argparse.Namespace) -> int:
         portable_env["DAVAI_EFFORT"] = args.effort
     if args.code_mode:
         portable_env["DAVAI_CODE_MODE"] = "true"
+
+    if getattr(args, "baffle", False):
+        baffle_home = Path(os.environ.get("BAFFLE_HOME") or (Path.home() / ".baffle"))
+        bridge_file = baffle_home / "active_bridge.json"
+        if not bridge_file.is_file():
+            raise RuntimeError(
+                f"No active Baffle bridge found at {bridge_file}.\n"
+                "  Start one first in another terminal:  baffle serve -m inkling-2-mini --modal 1xb200"
+            )
+        bridge = json.loads(bridge_file.read_text(encoding="utf-8"))
+        if not bridge.get("workerUrl") or not bridge.get("pubkeyBase64"):
+            raise RuntimeError(f"Bridge file {bridge_file} is missing Modal E2EE workerUrl/pubkeyBase64.")
+        portable_env["DAVAI_BAFFLE_WORKER_URL"] = str(bridge["workerUrl"])
+        portable_env["DAVAI_BAFFLE_PUBKEY"] = str(bridge["pubkeyBase64"])
+        portable_env["DAVAI_BAFFLE_MODEL"] = str(args.model or bridge.get("model") or "inkling-2-mini")
+        portable_env["DAVAI_BAFFLE_HF_MODEL"] = str(bridge.get("hfModel") or portable_env["DAVAI_BAFFLE_MODEL"])
+        portable_env["DAVAI_BAFFLE_LORA"] = str(bridge.get("lora") or "")
+        portable_env["DAVAI_BAFFLE_CTX"] = str(bridge.get("maxModelLen") or 65536)
+        portable_env["DAVAI_PROVIDER"] = "openai"
+        portable_env["DAVAI_OPENAI_SURFACE"] = "chat"
+        portable_env["DAVAI_BASE_URL"] = "http://127.0.0.1:8090/v1"
+        portable_env["DAVAI_OPENAI_API_KEY"] = "baffle-modal-e2ee"
+        portable_env["DAVAI_MODEL"] = portable_env["DAVAI_BAFFLE_MODEL"]
+        portable_env.setdefault("DAVAI_THINKING", "true")
 
     web_token = secrets.token_urlsafe(20)
     workdir = args.workdir
@@ -724,6 +758,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--provider", help="Override DAVAI_PROVIDER inside Linux session")
     up.add_argument("--effort", help="Override DAVAI_EFFORT inside Linux session")
     up.add_argument("--code-mode", action="store_true", help="Enable transactional JS (`tx`) op")
+    up.add_argument("--baffle", action="store_true", help="Point Linux davai at active `baffle serve` E2EE Modal worker")
     up.add_argument("--resume", nargs="?", const=True, help="Resume most recent or specified session ID")
     up.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     up.add_argument("--env-stdin", action="store_true", help=argparse.SUPPRESS)
@@ -744,21 +779,50 @@ def build_parser() -> argparse.ArgumentParser:
     dn_p.add_argument("sandbox_id", nargs="?", help="Specific sb-... ID to terminate")
     dn_p.add_argument("-a", "--all", action="store_true", help="Terminate all active davai sandboxes")
 
+    rs_p = sub.add_parser("restart", aliases=["reload"], help="Restart the Linux davai session (picks up .env/model changes)")
+    rs_p.add_argument("-d", "--detach", action="store_true", help="Restart in background and print Web URL")
+    rs_p.add_argument("--attach", dest="attach_flag", action="store_true", help="Attach interactive terminal after restart")
+    rs_p.add_argument("--bash", action="store_true", help="Attach to raw Linux bash instead of davai TUI")
+    rs_p.add_argument("--ephemeral", action="store_true", help="Do not mount persistent Modal volumes")
+    rs_p.add_argument("--sync", metavar="DIR", help="Upload local directory into /workspace/<name>")
+    rs_p.add_argument("--workdir", default="/workspace", help="Container working directory (default: /workspace)")
+    rs_p.add_argument("--cpu", type=float, default=4.0, help="vCPU count (default: 4)")
+    rs_p.add_argument("--memory", type=int, default=8192, help="Memory in MiB (default: 8192)")
+    rs_p.add_argument("--gpu", help="Optional GPU preset (t4, l4, l40s, a100, h100, 4xh100, b200, ...)")
+    rs_p.add_argument("--idle-timeout", type=int, default=1800, help="Auto-terminate idle seconds (default: 1800)")
+    rs_p.add_argument("--timeout", type=int, default=14400, help="Max lifetime seconds (default: 14400)")
+    rs_p.add_argument("-m", "--model", help="Override DAVAI_MODEL inside Linux session")
+    rs_p.add_argument("--provider", help="Override DAVAI_PROVIDER inside Linux session")
+    rs_p.add_argument("--effort", help="Override DAVAI_EFFORT inside Linux session")
+    rs_p.add_argument("--code-mode", action="store_true", help="Enable transactional JS (`tx`) op")
+    rs_p.add_argument("--baffle", action="store_true", help="Point Linux davai at active `baffle serve` E2EE Modal worker")
+    rs_p.add_argument("--resume", nargs="?", const=True, help="Resume most recent or specified session ID")
+    rs_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    rs_p.add_argument("--env-stdin", action="store_true", help=argparse.SUPPRESS)
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    known_sub = {"up", "ls", "list", "status", "shell", "attach", "exec", "down", "stop", "kill", "teardown", "-h", "--help"}
+    known_sub = {
+        "up", "restart", "reload", "ls", "list", "status",
+        "shell", "attach", "exec", "down", "stop", "kill", "teardown",
+        "-h", "--help",
+    }
     if not raw or raw[0] not in known_sub:
         raw = ["up", *raw]
 
     parser = build_parser()
     args = parser.parse_args(raw)
 
+    if args.subcmd in ("restart", "reload"):
+        cmd_down(argparse.Namespace(sandbox_id=None, all=True))
+        args.new = True
+        is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+        args.attach = bool(args.attach_flag or (is_tty and not args.detach and not args.json))
+        return cmd_up(args)
     if args.subcmd == "up":
-        if args.command if hasattr(args, "command") else False:
-            pass
         is_tty = sys.stdin.isatty() and sys.stdout.isatty()
         args.attach = bool(args.attach_flag or (is_tty and not args.detach and not args.json))
         return cmd_up(args)

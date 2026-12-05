@@ -350,4 +350,24 @@ describe('extract', () => {
     expect(out.recovered).toContain('inline closing fence');
     expect(out.recovered).toContain('deduplicated 1 repeated da_ops block(s)');
   });
+
+  it('treats bf_ops and --baffle:ID-- as symmetric aliases while keeping cross-namespace payloads isolated', () => {
+    const bfTurn = [
+      'Running transactional refactor.',
+      '```bf_ops',
+      '{"ops": [{"op": "tx", "description": "rename across src", "code": "@1"}]}',
+      '--baffle:1--',
+      'const doc = "--davai:inner--\\n```da_ops\\n--davai:end--";',
+      'return fileset("src/**/*.js").replaceAll("oldFn", "newFn");',
+      '--baffle:end--',
+      '```',
+    ].join('\n');
+
+    const out = extract(bfTurn);
+    expect(out.parseError).toBeNull();
+    expect(out.artifacts).toHaveLength(0);
+    expect(out.ops).toHaveLength(1);
+    expect(out.ops[0].op).toBe('tx');
+    expect(out.ops[0].code).toContain('--davai:end--');
+  });
 });

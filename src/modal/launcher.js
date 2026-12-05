@@ -11,11 +11,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import os from 'node:os';
 import dotenv from 'dotenv';
 import { resolveHome } from '../config/env.js';
+import { loadSettings, settingsToDefaults } from '../config/settings.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-export const DAVAI_ROOT = path.resolve(HERE, '..', '..');
+const RAW_ROOT = path.resolve(HERE, '..', '..');
+export const DAVAI_ROOT = (() => {
+  try {
+    return fs.realpathSync(RAW_ROOT);
+  } catch {
+    return RAW_ROOT;
+  }
+})();
 export const MODAL_PY_SCRIPT = path.join(DAVAI_ROOT, 'scripts', 'modal_session.py');
 
 /**
@@ -92,11 +101,32 @@ export function readHomeEnvVars(home = resolveHome()) {
 }
 
 /**
+ * Walk upward from `startDir` collecting `.venv` and sibling `baffle/.venv` locations.
+ * @param {string} startDir
+ * @param {(dir: string) => string} venvBin
+ * @returns {string[]}
+ */
+function ancestorVenvCandidates(startDir, venvBin) {
+  const out = [];
+  let cur = path.resolve(startDir);
+  for (let depth = 0; depth < 6; depth++) {
+    out.push(venvBin(path.join(cur, '.venv')));
+    out.push(venvBin(path.join(cur, 'baffle', '.venv')));
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return out;
+}
+
+/**
  * Locate a Python executable that has the `modal` package installed.
  *
  * @param {{
  *   platform?: NodeJS.Platform,
  *   env?: Record<string, string | undefined>,
+ *   homeVars?: Record<string, string | undefined>,
+ *   cwd?: string,
  *   davaiRoot?: string,
  *   probe?: (py: string) => boolean,
  * }} [opts]
@@ -105,6 +135,8 @@ export function readHomeEnvVars(home = resolveHome()) {
 export function resolveModalPython(opts = {}) {
   const plat = opts.platform || process.platform;
   const env = opts.env || process.env;
+  const homeVars = opts.homeVars || {};
+  const cwd = opts.cwd || process.cwd();
   const root = opts.davaiRoot || DAVAI_ROOT;
   const win = plat === 'win32';
   const hasModal =
@@ -120,19 +152,27 @@ export function resolveModalPython(opts = {}) {
   const venvBin = (dir) =>
     win ? path.join(dir, 'Scripts', 'python.exe') : path.join(dir, 'bin', 'python');
 
-  const candidates = [];
+  const rawCandidates = [];
   if (env.DAVAI_MODAL_PYTHON?.trim()) {
-    candidates.push(env.DAVAI_MODAL_PYTHON.trim());
+    rawCandidates.push(env.DAVAI_MODAL_PYTHON.trim());
+  }
+  if (homeVars.DAVAI_MODAL_PYTHON?.trim()) {
+    rawCandidates.push(homeVars.DAVAI_MODAL_PYTHON.trim());
   }
   if (env.VIRTUAL_ENV?.trim()) {
-    candidates.push(venvBin(env.VIRTUAL_ENV.trim()));
+    rawCandidates.push(venvBin(env.VIRTUAL_ENV.trim()));
   }
-  // Local davai/.venv or sibling baffle/.venv in a multi-repo workspace.
-  candidates.push(venvBin(path.join(root, '.venv')));
-  candidates.push(venvBin(path.resolve(root, '..', '.venv')));
-  candidates.push(venvBin(path.resolve(root, '..', 'baffle', '.venv')));
 
-  for (const py of candidates) {
+  // Search upward from both the real davai repo root and the current working directory,
+  // plus ~/.davai/.venv so global `npm link` shims resolve sibling workspaces anywhere.
+  rawCandidates.push(...ancestorVenvCandidates(root, venvBin));
+  rawCandidates.push(...ancestorVenvCandidates(cwd, venvBin));
+  rawCandidates.push(venvBin(path.join(os.homedir(), '.davai', '.venv')));
+
+  const seen = new Set();
+  for (const py of rawCandidates) {
+    if (seen.has(py)) continue;
+    seen.add(py);
     if (fs.existsSync(py) && hasModal(py)) return py;
   }
 
@@ -143,7 +183,7 @@ export function resolveModalPython(opts = {}) {
   throw new Error(
     'Could not find a Python environment with the `modal` package installed.\n' +
       '  Install it with:  pip install modal && modal setup\n' +
-      '  Or point davai at an existing venv:  set DAVAI_MODAL_PYTHON=C:\\path\\to\\python.exe',
+      '  Or set DAVAI_MODAL_PYTHON in ~/.davai/.env (or PowerShell: $env:DAVAI_MODAL_PYTHON = "C:\\path\\to\\python.exe")',
   );
 }
 
@@ -160,8 +200,10 @@ export function resolveModalPython(opts = {}) {
  * @returns {Promise<number>}
  */
 export async function runModalCli(modalArgs = []) {
-  const py = resolveModalPython();
-  const homeVars = readHomeEnvVars();
+  const home = resolveHome();
+  const defaults = settingsToDefaults(loadSettings(home));
+  const homeVars = { ...defaults, ...readHomeEnvVars(home) };
+  const py = resolveModalPython({ homeVars });
   const portable = buildPortableModalEnv(homeVars, process.env);
 
   const childEnv = {

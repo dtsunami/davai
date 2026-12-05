@@ -30,8 +30,28 @@ davai --modal exec -- uname -a
 # List active sandboxes and their HTTPS URLs:
 davai --modal ls
 
+# Restart the Linux sandbox to pick up ~/.davai/.env or model changes:
+davai --modal restart -d
+
 # Terminate the active Linux sandbox (flushes persistent volumes first):
 davai --modal down
+```
+
+## Pointing davai at a Baffle open-weights model on Modal
+
+Start `baffle serve` to spawn an E2EE Modal GPU worker and expose a local loopback
+OpenAI-compatible bridge (`127.0.0.1:8090/v1`):
+
+```bash
+# Terminal 1: launch open-weights model (+ optional LoRA) on Modal via Baffle
+baffle serve -m inkling-2-mini --modal 1xb200
+# or e.g.: baffle serve -m ripple-65b-preview --modal 1xb200 --lora ripple65b_instruct_bf_ops_v1
+
+# Terminal 2 (local Windows davai):
+davai --baffle
+
+# Or point your remote Modal Linux davai session directly at the Baffle E2EE GPU worker:
+davai --modal restart -d --baffle
 ```
 
 ## Storage & security model
