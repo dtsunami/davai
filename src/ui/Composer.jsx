@@ -6,14 +6,16 @@ import { HighlightedInput } from './highlight.jsx';
 import { useLineEditor } from './editor.js';
 
 /** Control keys owned by App.jsx or Composer mode-switching rather than readline. */
-const COMPOSER_RESERVED_CTRL = new Set(['g', 't', 's', 'x', 'c']);
+const COMPOSER_RESERVED_CTRL_IDLE = new Set(['g', 't', 's', 'x', 'c']);
+const COMPOSER_RESERVED_CTRL_BUSY = new Set(['g', 't', 's', 'x', 'c', 'f']);
 
 /**
  * Input composer: shell-grade cursor movement, multiline editing, history + ctrl+r
  * reverse search, Tab / Shift+Tab completion, live syntax highlighting, bracketed
- * paste (req 14), shell mode (`ctrl+s`), and Code Mode `tx` REPL (`ctrl+x`).
+ * paste (req 14), shell mode (`ctrl+s`), Code Mode `tx` REPL (`ctrl+x`), and live
+ * wheel/chord budget + `ctrl+f` Act-Now relays.
  */
-export function Composer({ onSubmit, session, busy, active = true }) {
+export function Composer({ onSubmit, onBudgetStep, onActNow, session, busy, inThinking = false, active = true }) {
   const { pastes } = session;
   const [shellMode, setShellMode] = useState(false);
   const [txMode, setTxMode] = useState(false);
@@ -24,7 +26,7 @@ export function Composer({ onSubmit, session, busy, active = true }) {
     multiline: true,
     enableHistory: true,
     enableSearch: true,
-    reservedCtrl: COMPOSER_RESERVED_CTRL,
+    reservedCtrl: busy ? COMPOSER_RESERVED_CTRL_BUSY : COMPOSER_RESERVED_CTRL_IDLE,
     onKeystroke: () => session.throughput?.recordKeystroke?.(),
     complete: (val, cur) =>
       completeInput(val, cur, session, { mode: txMode ? 'plain' : 'composer', shellMode }),
@@ -55,6 +57,12 @@ export function Composer({ onSubmit, session, busy, active = true }) {
       } else if (effect.type === 'ctrl' && effect.key === 'x') {
         setShellMode(false);
         setTxMode((x) => !x);
+      } else if (effect.type === 'ctrl' && effect.key === 'f') {
+        if (busy) onActNow?.();
+      } else if (effect.type === 'actNow') {
+        if (busy) onActNow?.();
+      } else if (effect.type === 'budgetStep') {
+        onBudgetStep?.(effect);
       }
     },
     onChange: (next) => {
@@ -113,7 +121,14 @@ export function Composer({ onSubmit, session, busy, active = true }) {
       ) : null}
       {hint ? <Text color={colors.dim}>  {hint}</Text> : null}
       {busy && value.trim() && !shellMode && !txMode ? (
-        <Text color={colors.dim}>  enter steers the run in progress</Text>
+        <Text color={value.trim().startsWith('!') || inThinking ? colors.accent : colors.dim}>
+          {'  '}
+          {inThinking
+            ? 'enter interrupts <think> & steers immediately'
+            : value.trim().startsWith('!')
+              ? 'enter interrupts stream & steers immediately'
+              : 'enter steers next step (prefix ! to interrupt now)'}
+        </Text>
       ) : null}
       {shellMode ? (
         <Text color={colors.dim}>  shell mode — output is added to context (ctrl+s to exit)</Text>

@@ -156,6 +156,17 @@ details.entry.error > summary { color: var(--red); }
 #transcript.hide-note [data-kind="note"],
 #transcript.hide-err [data-kind="err"] { display: none; }
 
+.thinking-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--mag);
+}
+.thinking-bar #act-now {
+  color: var(--mag);
+  border-color: var(--mag);
+}
 .thinking {
   border: 1px solid var(--line);
   border-left: 2px solid var(--mag);

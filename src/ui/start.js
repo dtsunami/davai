@@ -7,7 +7,15 @@ import { prepareTerminal, glyphs, formatTokens } from './theme.js';
 import { registerJsx } from './jsx-register.js';
 import { writeClipboard } from '../context/artifacts.js';
 
-export async function startTui({ input, cwd, overrides, resume, acceptStalePrompts, web }) {
+export async function startTui({
+  input,
+  cwd,
+  overrides,
+  resume,
+  acceptStalePrompts,
+  web,
+  bridgeLink = null,
+}) {
   registerJsx();
   prepareTerminal();
 
@@ -18,6 +26,7 @@ export async function startTui({ input, cwd, overrides, resume, acceptStalePromp
   ]);
 
   const session = await createSession({ cwd, overrides, resume, acceptStalePrompts });
+  if (bridgeLink) session.bridgeLink = bridgeLink;
   const { log } = session;
 
   // Started before Ink renders, so a failed bind is a plain error rather than something
@@ -52,14 +61,18 @@ export async function startTui({ input, cwd, overrides, resume, acceptStalePromp
 
   log.flight?.mark('idle', { ui: 'tui', web: Boolean(sidecar) });
 
+  const resetTerminalModes = () => {
+    if (process.stdout.isTTY) process.stdout.write('\x1b[?2004l\x1b[?1000l\x1b[?1006l');
+  };
+
   const onSignal = (sig) => {
-    if (process.stdout.isTTY) process.stdout.write('\x1b[?2004l');
+    resetTerminalModes();
     log.flight?.note('signal', { signal: sig || 'SIGTERM' });
     log.close('signal');
     instance.unmount();
   };
   const onUncaught = (err) => {
-    if (process.stdout.isTTY) process.stdout.write('\x1b[?2004l');
+    resetTerminalModes();
     log.flight?.crash('uncaughtException', err);
     log.event('crash', { kind: 'uncaughtException', message: err?.message, stack: err?.stack });
     if (!log.meta.endedAt) log.close('crash');
@@ -81,7 +94,7 @@ export async function startTui({ input, cwd, overrides, resume, acceptStalePromp
   try {
     await instance.waitUntilExit();
   } finally {
-    if (process.stdout.isTTY) process.stdout.write('\x1b[?2004l');
+    resetTerminalModes();
     process.off('SIGTERM', onSignal);
     process.off('SIGHUP', onSignal);
     process.off('uncaughtException', onUncaught);
@@ -211,11 +224,26 @@ function banner(session, sidecar, urlCopied) {
     w(`\u001b[33m  ${glyphs.warn} ${first}\u001b[0m`);
     for (const line of rest) w(`  ${line}`);
   }
+  if (session.bridgeLink) {
+    const bst = session.bridgeLink.status ? session.bridgeLink.status() : {};
+    w(
+      cyan(`  e2ee  ${glyphs.arrow} `) +
+        dim(
+          `${bst.gpuLabel || bst.gpu || 'modal'} (TP=${bst.tensorParallel || 1})` +
+            `${bst.lora ? ` · ${bst.servingMerged ? 'merged' : 'lora'}:${bst.lora}` : ''}` +
+            ` · X25519=${bst.workerPubKeyFp || 'ram'} · /bridge or ctrl+b`,
+        ),
+    );
+  }
   if (sidecar) {
     // Printed with the token in it: this is the thing you paste into a phone, and the
     // alternative is making the operator assemble a URL from two lines of banner.
     w(dim(`  web ${glyphs.arrow} ${sidecar.url}${urlCopied ? ' · copied to clipboard' : ''}`));
   }
-  w(dim('  /help for commands · ctrl+g context · ctrl+a artifacts · esc cancel'));
+  w(
+    dim(
+      `  /help for commands · ctrl+g context · ctrl+a artifacts${session.bridgeLink ? ' · ctrl+b bridge' : ''} · esc cancel`,
+    ),
+  );
   w('');
 }

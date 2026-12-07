@@ -21,6 +21,7 @@ export function createAnthropic({
   temperature,
   thinkingVisible,
   streamTimeout,
+  liveCfg = undefined,
 }) {
   const client = new Anthropic({ apiKey, maxRetries: 3, timeout: 10 * 60 * 1000 });
 
@@ -29,9 +30,11 @@ export function createAnthropic({
     model,
 
     async *send({ system, messages, signal }) {
+      const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
+      const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
       const params = {
         model,
-        max_tokens: maxTokens,
+        max_tokens: effMaxTokens,
         // Cache the stable prefix (system prompt + protocol + grounding), and the
         // conversation so far: see withCacheBreakpoints.
         system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
@@ -41,6 +44,8 @@ export function createAnthropic({
       if (model.startsWith('claude-haiku')) {
         // Haiku 4.5 predates adaptive thinking and rejects output_config.effort.
         if (temperature != null) params.temperature = temperature;
+      } else if (skipThink) {
+        params.output_config = { effort: 'low' };
       } else {
         params.thinking = {
           type: 'adaptive',

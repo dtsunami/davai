@@ -293,7 +293,21 @@ export function parseDaOps(body) {
     );
   }
 
-  return resolved;
+  const IDEMPOTENT_READ_OPS = new Set(['read', 'list', 'grep', 'glob']);
+  const dedupedResolved = [];
+  for (const opObj of resolved) {
+    const prev = dedupedResolved[dedupedResolved.length - 1];
+    if (
+      prev &&
+      opObj &&
+      IDEMPOTENT_READ_OPS.has(opObj.op) &&
+      JSON.stringify(prev) === JSON.stringify(opObj)
+    ) {
+      continue;
+    }
+    dedupedResolved.push(opObj);
+  }
+  return dedupedResolved;
 }
 
 /**
@@ -303,10 +317,35 @@ export function parseDaOps(body) {
  */
 export function extract(text) {
   const { blocks, prose } = scanBlocks(text);
-  const opBlocks = blocks.filter((b) => b.kind === 'da_ops');
+  const allOpBlocks = blocks.filter((b) => b.kind === 'da_ops');
+  const abortedCount = allOpBlocks.filter((b) => b.body.includes('// [aborted: repeated op]')).length;
+  const opBlocks = allOpBlocks.filter((b) => !b.body.includes('// [aborted: repeated op]'));
   const artifacts = blocks.filter((b) => b.kind === 'artifact' && !(b.unterminated && !b.body.trim()));
 
   if (!opBlocks.length) {
+    if (abortedCount > 0) {
+      return { ops: null, parseError: null, artifacts, prose, recovered: 'aborted repeated-op block' };
+    }
+    // A turn whose ENTIRE output is a bare/unterminated opening code fence (` ``` `) with
+    // zero prose and zero artifacts was truncated right at the fence token (e.g. session
+    // 421f60bc7f turns 7-9). Surface it as a truncated-fence parseError so the harness
+    // asks for a clean re-emission instead of misreporting "said it would act".
+    if (
+      !prose &&
+      !artifacts.length &&
+      blocks.length > 0 &&
+      blocks.every((b) => b.unterminated && !b.body.trim())
+    ) {
+      return {
+        ops: null,
+        parseError:
+          'response ended right after opening a code fence (` ``` `) with no body — ' +
+          'emit a complete `da_ops` block or write your plain prose conclusion.',
+        artifacts,
+        prose,
+        recovered: null,
+      };
+    }
     return { ops: null, parseError: null, artifacts, prose, recovered: null };
   }
 
@@ -318,17 +357,24 @@ export function extract(text) {
   //
   // More than one block per turn is a protocol violation, but merging them is the
   // charitable read and keeps the session moving.
-  const merged = [];
-  try {
-    for (const b of opBlocks) merged.push(...parseDaOps(b.body));
-  } catch (err) {
+  const validBlocks = [];
+  let firstErr = null;
+  for (const b of opBlocks) {
+    try {
+      validBlocks.push({ block: b, ops: parseDaOps(b.body) });
+    } catch (err) {
+      if (!firstErr) firstErr = err;
+    }
+  }
+
+  if (!validBlocks.length) {
     const cut = opBlocks.some((b) => b.unterminated);
     return {
       ops: null,
       parseError: cut
         ? 'a da_ops block was never closed — the response was probably cut off. ' +
           'Resend the complete block.'
-        : err.message,
+        : firstErr?.message || 'invalid da_ops block',
       artifacts,
       prose,
       recovered: null,
@@ -339,24 +385,23 @@ export function extract(text) {
   // leaked reasoning drafts a batch and then re-emits the exact same batch at the end),
   // while still merging genuinely distinct blocks if a model splits ops across two.
   const dedupedBlocks = [];
-  for (const b of opBlocks) {
+  for (const vb of validBlocks) {
     const prev = dedupedBlocks[dedupedBlocks.length - 1];
-    if (prev && prev.body.trim() === b.body.trim()) continue;
-    dedupedBlocks.push(b);
+    if (prev && prev.block.body.trim() === vb.block.body.trim()) continue;
+    dedupedBlocks.push(vb);
   }
-  let finalOps = merged;
-  if (dedupedBlocks.length < opBlocks.length) {
-    finalOps = [];
-    for (const b of dedupedBlocks) finalOps.push(...parseDaOps(b.body));
-  }
+  const finalOps = [];
+  for (const vb of dedupedBlocks) finalOps.push(...vb.ops);
 
   const reasons = [];
-  if (opBlocks.some((b) => b.inlineFence)) reasons.push('inline opening fence');
-  if (opBlocks.some((b) => b.inlineCloseFence)) reasons.push('inline closing fence');
-  if (opBlocks.some((b) => b.unterminated)) reasons.push('no closing fence');
-  if (dedupedBlocks.length < opBlocks.length) {
+  if (abortedCount > 0) reasons.push('restarted after aborted repeated-op block');
+  if (firstErr && validBlocks.length > 0) reasons.push('discarded malformed earlier da_ops block');
+  if (dedupedBlocks.some((vb) => vb.block.inlineFence)) reasons.push('inline opening fence');
+  if (dedupedBlocks.some((vb) => vb.block.inlineCloseFence)) reasons.push('inline closing fence');
+  if (dedupedBlocks.some((vb) => vb.block.unterminated)) reasons.push('no closing fence');
+  if (dedupedBlocks.length < validBlocks.length) {
     reasons.push(
-      `deduplicated ${opBlocks.length - dedupedBlocks.length} repeated da_ops block(s)`,
+      `deduplicated ${validBlocks.length - dedupedBlocks.length} repeated da_ops block(s)`,
     );
   }
 

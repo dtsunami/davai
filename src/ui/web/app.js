@@ -103,6 +103,7 @@ const PANE_TAB = {
   context: 'ctx',
   tx: 'tx',
   tps: 'perf',
+  bridge: 'perf',
   model: 'models',
   artifacts: 'art',
   keys: 'models',
@@ -499,6 +500,7 @@ function applyFilters() {
   }
   // The live thinking box lives outside the transcript, so it needs telling separately.
   $('thinking').classList.toggle('filtered', !state.filters.think);
+  $('thinking-bar').classList.toggle('filtered', !state.filters.think);
   try { localStorage.setItem('davai-filters', JSON.stringify(state.filters)); } catch { /* private mode */ }
 }
 
@@ -545,11 +547,20 @@ function schedulePaint() {
     if (pendingPaint.thinking !== null) {
       const text = pendingPaint.thinking;
       pendingPaint.thinking = null;
-      const n = $('thinking');
-      n.textContent = text;
-      n.hidden = !text;
+      paintThinkingDom(text);
     }
   });
+}
+
+function paintThinkingDom(text) {
+  const n = $('thinking');
+  n.textContent = text;
+  n.hidden = !text;
+  $('thinking-bar').hidden = !text;
+  if (text) {
+    const est = Math.max(1, Math.ceil(text.length / 3.8));
+    $('thinking-meta').textContent = `thinking · ~${fmtTokens(est)}/${fmtThinkBudget(state.session?.thinkBudget)} tok`;
+  }
 }
 
 function setLive(text) {
@@ -578,9 +589,7 @@ function flushPaint() {
     pendingPaint.live = null;
   }
   if (pendingPaint.thinking !== null) {
-    const n = $('thinking');
-    n.textContent = pendingPaint.thinking;
-    n.hidden = !pendingPaint.thinking;
+    paintThinkingDom(pendingPaint.thinking);
     pendingPaint.thinking = null;
   }
 }
@@ -621,10 +630,18 @@ function renderQueue() {
 
 // --- header / stats ---
 
+function fmtThinkBudget(tb) {
+  if (tb === 0) return 'off';
+  if (tb == null || !Number.isFinite(tb)) return 'auto';
+  return fmtTokens(tb);
+}
+
 function renderHeader(d) {
   $('model').textContent = `${d.provider}/${d.model}`;
   $('cwd').textContent = d.cwd || '';
   $('codemode-badge').hidden = !d.codeMode;
+  const outPart = d.maxTokens ? ` · out:${fmtTokens(d.maxTokens)}` : '';
+  $('budget-chip').textContent = `think:${fmtThinkBudget(d.thinkBudget)}${outPart}`;
   if (d.stats) renderStats({ ...d.stats, total: d.stats.cost });
   if (d.yolo) $('model').style.color = 'var(--red)';
 }
@@ -2499,6 +2516,32 @@ function bind() {
 
   $('send').onclick = send;
   $('cancel').onclick = () => api('/api/cancel', {}).catch(() => {});
+  $('act-now').onclick = () => api('/api/act', {}).catch(() => {});
+  $('budget-chip').addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const target = e.shiftKey || e.ctrlKey || e.altKey ? 'out' : 'think';
+    const dir = e.deltaY < 0 ? 'up' : 'down';
+    api('/api/budget', { step: { target, dir } })
+      .then((r) => {
+        if (state.session) {
+          state.session.thinkBudget = r.thinkBudget;
+          state.session.maxTokens = r.maxTokens;
+          renderHeader(state.session);
+        }
+      })
+      .catch(() => {});
+  }, { passive: false });
+  $('budget-chip').onclick = () => {
+    api('/api/budget', { step: { target: 'think', dir: 'down' } })
+      .then((r) => {
+        if (state.session) {
+          state.session.thinkBudget = r.thinkBudget;
+          state.session.maxTokens = r.maxTokens;
+          renderHeader(state.session);
+        }
+      })
+      .catch(() => {});
+  };
   $('approve-yes').onclick = () => answer(true);
   $('approve-edit').onclick = startApprovalEdit;
   $('approve-no').onclick = () => answer(false);
@@ -2617,6 +2660,11 @@ function bind() {
       if (completeItems.length) return hideComplete();
       if (!$('perf-pop').hidden) return closePop();
       if (state.busy) api('/api/cancel', {}).catch(() => {});
+      return;
+    }
+    if (e.ctrlKey && e.key === 'f' && state.busy && !$('thinking').hidden) {
+      e.preventDefault();
+      api('/api/act', {}).catch(() => {});
       return;
     }
     if (e.ctrlKey && e.key === 'g') { e.preventDefault(); setTab(currentTab === 'ctx' ? 'chat' : 'ctx'); }

@@ -279,7 +279,15 @@ describe('extract', () => {
   it('ignores an empty unterminated trailing fence instead of registering a 0-byte artifact', () => {
     const out = extract('Some prose before a cut-off fence.\n```');
     expect(out.ops).toBeNull();
+    expect(out.parseError).toBeNull();
     expect(out.artifacts).toEqual([]);
+  });
+
+  it('surfaces a parseError when the entire turn is a bare cut-off opening fence (` ``` `)', () => {
+    const out = extract('```');
+    expect(out.ops).toBeNull();
+    expect(out.artifacts).toEqual([]);
+    expect(out.parseError).toMatch(/opening a code fence/);
   });
 
   it('keeps renderMarkdown and createOpsFilter aligned on inline da_ops fences and nested payload fences', async () => {

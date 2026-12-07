@@ -27,6 +27,8 @@ OPTIONS
   -m, --model <id>       override the model for this run
       --provider <name>  anthropic | openai | gemini | grok | openrouter
       --effort <level>   low | medium | high | xhigh | max
+      --think-budget <v> thinking token budget: off | 512 | 2k | 8k | auto
+      --max-tokens <n>   max output tokens per turn (e.g. 16384, 65536)
   -C, --cwd <dir>        run against a different working directory
       --web              also serve the session over http (default localhost:7878)
       --port <n>         port for --web; 0 picks a free one
@@ -103,6 +105,12 @@ export function parseArgs(argv) {
         break;
       case '--effort':
         out.overrides.DAVAI_EFFORT = next();
+        break;
+      case '--think-budget':
+        out.overrides.DAVAI_THINK_BUDGET = next();
+        break;
+      case '--max-tokens':
+        out.overrides.DAVAI_MAX_TOKENS = next();
         break;
       case '-C':
       case '--cwd':

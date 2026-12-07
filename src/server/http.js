@@ -37,6 +37,14 @@ import {
   promptState,
 } from '../session/promptedit.js';
 import { dropSegment, pinSegment, summarizeSegments, runCompact } from '../context/manage.js';
+import {
+  formatThinkBudget,
+  parseOutBudget,
+  parseThinkBudget,
+  sendBridgeControl,
+  stepOutBudget,
+  stepThinkBudget,
+} from '../ui/budgets.js';
 
 const require = createRequire(import.meta.url);
 
@@ -156,6 +164,8 @@ export function createWebServer({
     if (req.method === 'POST' && url.pathname === '/api/paste') return postPaste(req, res);
     if (req.method === 'POST' && url.pathname === '/api/submit') return postSubmit(req, res);
     if (req.method === 'POST' && url.pathname === '/api/approve') return postApprove(req, res);
+    if (req.method === 'POST' && url.pathname === '/api/act') return postAct(req, res);
+    if (req.method === 'POST' && url.pathname === '/api/budget') return postBudget(req, res);
     if (req.method === 'POST' && url.pathname === '/api/cancel') {
       session.shellController?.abort();
       session.agent.cancel();
@@ -211,6 +221,9 @@ export function createWebServer({
       model: cfg.model.id,
       contextLimit: cfg.contextLimit,
       effort: cfg.model.effort ? cfg.effort : null,
+      thinkBudget: cfg.thinkBudget ?? null,
+      maxTokens: cfg.maxTokens ?? null,
+      maxOutput: cfg.model?.maxOutput ?? 65536,
       codeMode: Boolean(cfg.codeMode),
       yolo: Boolean(cfg.yolo),
       stats: session.agent.stats,
@@ -802,6 +815,77 @@ export function createWebServer({
       });
       // Already answered, most likely from the REPL or another tab. Not an error.
       json(res, { ok, stale: !ok });
+    });
+  }
+
+  function postAct(req, res) {
+    body(req, (err, data) => {
+      if (err) return json(res, { error: err.message }, 400);
+      if (!session.agent?.busy) return json(res, { ok: false, mode: 'idle' });
+      const steer = String(data?.steer || '').trim();
+      const r = session.agent.actNow(steer);
+      if (r.ok) {
+        bus.publish('transcript', {
+          type: 'notice',
+          message: `cutting <think> (${r.mode}) — acting immediately${steer ? `: ${steer}` : ''}`,
+          origin: 'web',
+        });
+      }
+      json(res, r);
+    });
+  }
+
+  function postBudget(req, res) {
+    body(req, (err, data) => {
+      if (err) return json(res, { error: err.message }, 400);
+      const { cfg, agent } = session;
+      const modelCap = cfg.model?.maxOutput || 65536;
+
+      if (data?.step) {
+        const delta = data.step.dir === 'down' ? -1 : 1;
+        if (data.step.target === 'out') {
+          cfg.maxTokens = stepOutBudget(cfg.maxTokens, delta, modelCap);
+        } else {
+          cfg.thinkBudget = stepThinkBudget(cfg.thinkBudget ?? null, delta);
+        }
+      } else {
+        if (data?.thinkBudget !== undefined) {
+          const parsed = parseThinkBudget(data.thinkBudget);
+          if (parsed === undefined) {
+            return json(res, { error: `invalid thinking budget "${data.thinkBudget}"` }, 400);
+          }
+          cfg.thinkBudget = parsed;
+        }
+        if (data?.maxTokens !== undefined) {
+          const parsedOut = parseOutBudget(data.maxTokens, modelCap);
+          if (parsedOut === undefined) {
+            return json(res, { error: `invalid output budget "${data.maxTokens}"` }, 400);
+          }
+          cfg.maxTokens = parsedOut;
+        }
+      }
+
+      const bridgeRes = sendBridgeControl(session, {
+        action: 'set_budgets',
+        thinkBudget: cfg.thinkBudget ?? null,
+        maxTokens: cfg.maxTokens,
+      });
+      if (
+        !bridgeRes?.handledInStream &&
+        agent?.busy &&
+        agent.inThinkingPhase &&
+        typeof cfg.thinkBudget === 'number' &&
+        Math.ceil((bus.state?.thinking?.length || 0) / 3.8) >= Math.max(1, cfg.thinkBudget)
+      ) {
+        agent.actNow('');
+      }
+      bus.publish('session-changed', null);
+      json(res, {
+        ok: true,
+        thinkBudget: cfg.thinkBudget ?? null,
+        thinkLabel: formatThinkBudget(cfg.thinkBudget),
+        maxTokens: cfg.maxTokens ?? null,
+      });
     });
   }
 

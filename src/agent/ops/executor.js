@@ -270,7 +270,48 @@ export function formatResults(outcome) {
   }
 
   const parts = [];
+  const seenEofReadByPath = new Set();
+  let collapsedEofCount = 0;
+  let collapsedEofPath = '';
+  let collapsedEofFirstIdx = -1;
+  let collapsedEofLastIdx = -1;
+  let collapsedEofTotalLines = 0;
+
+  const flushCollapsedEof = () => {
+    if (!collapsedEofCount) return;
+    const span =
+      collapsedEofFirstIdx === collapsedEofLastIdx
+        ? `[${collapsedEofFirstIdx}]`
+        : `[${collapsedEofFirstIdx}..${collapsedEofLastIdx}]`;
+    parts.push(
+      `${span} read: ${collapsedEofCount} redundant out-of-EOF slice(s) on ${collapsedEofPath} omitted (file has only ${collapsedEofTotalLines} lines)`,
+    );
+    collapsedEofCount = 0;
+  };
+
   for (const r of outcome.results) {
+    const isOutOfEofRead =
+      r.ok &&
+      r.op === 'read' &&
+      r.result &&
+      r.result.content === '' &&
+      typeof r.result.note === 'string' &&
+      r.result.note.startsWith('file has only ');
+    if (isOutOfEofRead) {
+      if (seenEofReadByPath.has(r.result.path)) {
+        if (collapsedEofCount > 0 && collapsedEofPath !== r.result.path) flushCollapsedEof();
+        if (collapsedEofCount === 0) {
+          collapsedEofPath = r.result.path;
+          collapsedEofFirstIdx = r.index;
+          collapsedEofTotalLines = r.result.totalLines;
+        }
+        collapsedEofLastIdx = r.index;
+        collapsedEofCount++;
+        continue;
+      }
+      seenEofReadByPath.add(r.result.path);
+    }
+    flushCollapsedEof();
     const head = `[${r.index}] ${r.op}`;
     if (!r.ok) {
       // A failed shell op carries its result (exit code, stderr, notes). Printing only
@@ -285,6 +326,7 @@ export function formatResults(outcome) {
     }
     parts.push(`${head}: ${summarize(r.op, r.result)}`);
   }
+  flushCollapsedEof();
   for (const e of outcome.errors) {
     parts.push(`[${e.index}] ${e.op}: ERROR ${e.message}`);
   }

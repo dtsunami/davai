@@ -29,6 +29,7 @@
         <span id="codemode-badge" class="tx-badge" title="Code Mode (tx) active — click to open REPL" hidden>tx</span>
         <span class="muted" id="cwd"></span>
         <span class="spacer"></span>
+        <button id="budget-chip" class="chip plain" title="thinking &amp; output token budgets — wheel to step (shift+wheel adjusts output), click to cycle">think:auto</button>
         <span class="muted" id="stats"></span>
         <button id="perf-chip" class="chip" title="throughput — hover for detail, click for the full pane">
           <canvas id="spark" width="120" height="18"></canvas>
@@ -62,6 +63,11 @@
           </div>
           <div id="scroll" class="scroll">
             <div id="transcript"></div>
+            <div id="thinking-bar" class="thinking-bar" hidden>
+              <span id="thinking-meta" class="muted">thinking</span>
+              <span class="spacer"></span>
+              <button id="act-now" class="chip" title="cut reasoning and act immediately (ctrl+f)">act now</button>
+            </div>
             <div id="thinking" class="thinking" hidden></div>
             <div id="live" class="live" hidden></div>
             <div id="status" class="status" hidden></div>

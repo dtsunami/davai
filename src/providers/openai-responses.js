@@ -30,6 +30,7 @@ export function createOpenAIResponses({
   thinkingVisible,
   baseURL = undefined,
   streamTimeout = undefined,
+  liveCfg = undefined,
   name = 'openai',
   client = new OpenAI({ apiKey, baseURL, maxRetries: 3, timeout: 10 * 60 * 1000 }),
 }) {
@@ -39,21 +40,23 @@ export function createOpenAIResponses({
     api: 'responses',
 
     async *send({ system, messages, signal }) {
+      const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
+      const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
       const params = {
         model,
         instructions: system,
         input: messages.map(toResponsesItem),
-        max_output_tokens: maxTokens,
+        max_output_tokens: effMaxTokens,
         stream: true,
         store: false,
       };
       if (temperature != null) params.temperature = temperature;
       if (effort) {
         params.reasoning = {
-          effort: OPENAI_EFFORT[effort] || 'medium',
+          effort: skipThink ? 'low' : OPENAI_EFFORT[effort] || 'medium',
           // Without this the model still reasons and still bills reasoning tokens; it
           // just never tells you what it was weighing.
-          ...(thinkingVisible ? { summary: 'auto' } : {}),
+          ...(thinkingVisible && !skipThink ? { summary: 'auto' } : {}),
         };
       }
 

@@ -29,6 +29,7 @@ export function createOpenAI({
   baseURL = undefined,
   defaultHeaders = undefined,
   streamTimeout = undefined,
+  liveCfg = undefined,
   name = 'openai',
   client = new OpenAI({
     apiKey,
@@ -44,9 +45,12 @@ export function createOpenAI({
     model,
 
     async *send({ system, messages, signal }) {
+      const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
+      const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
+      const effEffort = skipThink ? 'minimal' : effort;
       const params = {
         model,
-        max_completion_tokens: maxTokens,
+        max_completion_tokens: effMaxTokens,
         messages: [
           { role: 'system', content: system },
           ...messages.map(toOpenAIMessage),
@@ -55,15 +59,11 @@ export function createOpenAI({
         stream_options: { include_usage: true },
       };
       if (temperature != null) params.temperature = temperature;
-      // Reasoning-capable models take an effort hint; older ones reject it, so this is
-      // best-effort and stripped on a 400 below. OpenRouter is the exception to the
-      // shared shape: it wants a `reasoning` object and maps the effort per upstream,
-      // and `reasoning_effort` meant for OpenAI is not honoured on a routed model.
-      if (effort) {
+      if (effEffort) {
         if (name === 'openrouter') {
-          params.reasoning = { effort: OPENROUTER_EFFORT[effort] || 'medium' };
+          params.reasoning = { effort: OPENROUTER_EFFORT[effEffort] || 'medium' };
         } else {
-          params.reasoning_effort = OPENAI_EFFORT[effort] || 'medium';
+          params.reasoning_effort = skipThink ? 'none' : OPENAI_EFFORT[effEffort] || 'medium';
         }
       }
 

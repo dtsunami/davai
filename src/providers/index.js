@@ -173,6 +173,7 @@ export function createProvider(cfg, override = {}) {
     thinkingVisible: cfg.thinkingVisible,
     baseURL: cfg.baseURL,
     streamTimeout: cfg.streamTimeout,
+    liveCfg: cfg,
   };
 
   return withAuthDiagnostics(adapterFor(cfg, common), cfg, common.model);

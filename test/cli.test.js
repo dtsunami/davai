@@ -86,4 +86,13 @@ describe('the rest of the surface', () => {
     expect(err.message).toContain('unknown option: --nonsense');
     expect(err.message).toContain('USAGE');
   });
+
+  it('parses --think-budget and --max-tokens into overrides', () => {
+    const a = parseArgs(['--think-budget', '2k', '--max-tokens', '32768', 'check', 'it']);
+    expect(a.overrides).toEqual({
+      DAVAI_THINK_BUDGET: '2k',
+      DAVAI_MAX_TOKENS: '32768',
+    });
+    expect(a.input).toBe('check it');
+  });
 });

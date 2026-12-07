@@ -497,6 +497,7 @@ export function createGemini({
   thinkingVisible,
   baseURL,
   streamTimeout,
+  liveCfg = undefined,
   client: injectedClient,
 }) {
   if (!thinkingVisible) {
@@ -527,11 +528,16 @@ export function createGemini({
     model,
 
     async *send({ system, messages, signal }) {
+      const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
+      const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
+      const effEffort = skipThink ? 'low' : effort;
       const thinkingLevel =
-        effort && supportsGeminiThinkingLevel(model) ? GEMINI_THINKING_LEVEL[effort] : undefined;
+        effEffort && supportsGeminiThinkingLevel(model)
+          ? GEMINI_THINKING_LEVEL[effEffort]
+          : undefined;
       const baseConfig = {
         systemInstruction: system,
-        maxOutputTokens: maxTokens,
+        maxOutputTokens: effMaxTokens,
         ...(temperature != null ? { temperature } : {}),
         ...(signal ? { abortSignal: signal } : {}),
       };

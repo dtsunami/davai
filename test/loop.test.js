@@ -998,4 +998,30 @@ describe('superseded failed-op context compression', () => {
     expect(turn3).toContain('export const x = 7;');
     expect(turn3).not.toContain('superseded da_ops');
   });
+
+  it('blocks an identical repeated failing shell command before asking for approval again', async () => {
+    const failingShellBatch =
+      'Checking diff.\n```da_ops\n' +
+      JSON.stringify({
+        ops: [{ op: 'shell', cmd: 'node -e "process.exit(255)"' }],
+      }) +
+      '\n```';
+    const provider = stubProvider([
+      failingShellBatch,
+      failingShellBatch,
+      'Recovered without re-running the failing shell command.',
+    ]);
+    let approvalPrompts = 0;
+    const { agent } = makeAgent(provider);
+    agent.on('approval-request', () => {
+      approvalPrompts++;
+    });
+    const events = await drive(agent, 'check diff');
+
+    // Only prompted ONCE for the failing shell command; the second identical submission
+    // was rejected automatically before reaching `#requestApproval`!
+    expect(approvalPrompts).toBe(1);
+    expect(events.warning.some((w) => /blocked repeated failing shell command/.test(w.message))).toBe(true);
+    expect(events.done[0].prose).toContain('Recovered');
+  });
 });

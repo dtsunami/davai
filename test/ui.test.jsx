@@ -1158,4 +1158,152 @@ describe('tx Code Mode TUI rendering regressions (blenderbot session 2531b2cee2)
     await waitForText(stdout, 'line-1: payload content');
     app.unmount();
   });
+
+  it('renders combined single-terminal Baffle E2EE bridge badge in StatusBar and toggles BridgePane on ctrl+b / /bridge', async () => {
+    const listeners = new Set();
+    let sampled = 0;
+    session.bridgeLink = {
+      modelAlias: 'ripple-65b-preview',
+      baseURL: 'http://127.0.0.1:8090/v1',
+      logs: ['[baffle-modal] Launching vLLM (variant=nightly, TP=1, sm=sm103, ctx=1048576)...'],
+      lastHw: {
+        smUtilPct: 92,
+        hbmBwUtilPct: 68,
+        vramUsedGiB: 193.4,
+        vramTotalGiB: 267.7,
+        kvUsagePct: 14.2,
+        prefixHitPct: 95.1,
+        runningReqs: 1,
+      },
+      status: () => ({
+        state: 'ready',
+        gpu: '1xb300',
+        gpuLabel: '1× NVIDIA B300',
+        tensorParallel: 1,
+        model: 'ricursiveAI/Ripple-65B-Preview',
+        lora: 'ripple65b_instruct_tx_v1',
+        servingMerged: true,
+        maxModelLen: 1048576,
+        workerPubKeyFp: 'XBYy+xW6',
+      }),
+      sampleTelemetry: async () => {
+        sampled++;
+        return session.bridgeLink.lastHw;
+      },
+      subscribe: (fn) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    };
+
+    const stdout = fakeStdout(120);
+    const stdin = fakeStdin();
+    const app = render(<App session={session} />, {
+      stdout,
+      stdin,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    });
+    await waitForText(stdout, '1xb300');
+    expect(lastRender(stdout)).toContain('kv:14%');
+
+    // Ctrl+B opens BridgePane in the same terminal:
+    stdin.write('\x02');
+    await waitForText(stdout, 'Baffle E2EE Modal Bridge');
+    await waitForText(stdout, 'ripple65b_instruct_tx_v1');
+    await waitForText(stdout, 'SM 92%');
+    expect(sampled).toBeGreaterThanOrEqual(1);
+
+    // Esc closes BridgePane cleanly:
+    stdin.write('\x1b');
+    await flush();
+    app.unmount();
+  });
+
+  it('adjusts thinking & output budgets via SGR mouse wheel / Alt+arrows, triggers Act Now on Ctrl+F, and releases mouse mode in panes', async () => {
+    const bridgeControls = [];
+    session.cfg.maxTokens = 65536;
+    session.cfg.thinkBudget = null;
+    session.bridgeLink = {
+      modelAlias: 'ripple-65b-preview',
+      baseURL: 'http://127.0.0.1:8090/v1',
+      logs: [],
+      lastHw: null,
+      status: () => ({ state: 'ready', gpu: '1xb300' }),
+      control: (payload) => {
+        bridgeControls.push(payload);
+        return { ok: true, handledInStream: payload.action === 'act_now' };
+      },
+      sampleTelemetry: async () => null,
+      subscribe: () => () => {},
+    };
+
+    let actNowCalls = 0;
+    session.agent.busy = true;
+    session.agent.inThinkingPhase = true;
+    session.agent.actNow = (steer = '') => {
+      actNowCalls++;
+      session.agent.onBridgeControl?.({ action: 'act_now', steerNote: steer });
+      return { ok: true, mode: 'in-stream-kv' };
+    };
+
+    const stdout = fakeStdout(120);
+    const stdin = fakeStdin();
+
+    const app = render(<App session={session} />, {
+      stdout,
+      stdin,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    });
+    await flush();
+
+    session.agent.emit('turn-start');
+    session.agent.emit('thinking', 'Analyzing long-context attention layout and KV blocks...');
+    await waitForText(stdout, 'Analyzing long-context');
+    expect(lastRender(stdout)).toContain('think:auto');
+    expect(lastRender(stdout)).toContain('out:65.5k');
+    expect(stdout.frames.join('')).toContain('\x1b[?1000h\x1b[?1006h');
+
+    // Roll SGR mouse wheel DOWN once (`\x1b[<65;40;10M`): `auto` -> `4k` (`4096`)
+    stdin.write('\x1b[<65;40;10M');
+    await flush();
+    expect(session.cfg.thinkBudget).toBe(4096);
+    await waitForText(stdout, 'think:4.1k');
+
+    // Roll SGR mouse wheel DOWN again: `4096` -> `2048` (`2.0k`)
+    stdin.write('\x1b[<65;40;10M');
+    await flush();
+    expect(session.cfg.thinkBudget).toBe(2048);
+
+    // Alt+Up (`\x1b[1;3A`) steps `thinkBudget` back up: `2048` -> `4096`
+    stdin.write('\x1b[1;3A');
+    await flush();
+    expect(session.cfg.thinkBudget).toBe(4096);
+
+    // Shift + SGR mouse wheel DOWN (`btn = 65 | 4 = 69`): steps `maxTokens` `65536` -> `32768`
+    stdin.write('\x1b[<69;40;10M');
+    await flush();
+    expect(session.cfg.maxTokens).toBe(32768);
+    await waitForText(stdout, 'out:32.8k');
+
+    // Stray left-click press/release (`\x1b[<0;12;5M\x1b[<0;12;5m`) must NEVER leak into composer buffer!
+    stdin.write('\x1b[<0;12;5M\x1b[<0;12;5m');
+    await flush();
+    expect(session._composerHasText).toBe(false);
+
+    // Raw Ctrl+F (`\x06`) while busy triggers `actNow` -> `bridgeLink.control({ action: 'act_now' })`!
+    stdin.write('\x06');
+    await flush();
+    expect(actNowCalls).toBe(1);
+    expect(bridgeControls.some((c) => c.action === 'act_now')).toBe(true);
+
+    // Opening ContextPane (`Ctrl+G` = `\x07`) while busy releases SGR mouse mode so panes scroll normally
+    const framesBeforePane = stdout.frames.length;
+    stdin.write('\x07');
+    await flush();
+    expect(stdout.frames.slice(framesBeforePane).join('')).toContain('\x1b[?1000l\x1b[?1006l');
+
+    app.unmount();
+  });
 });

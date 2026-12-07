@@ -152,6 +152,49 @@ describe('compaction', () => {
     const summary = l.segments.find((s) => s.type === 'summary');
     expect(summary.part.text).toContain('condensed summary');
   });
+
+  it('evicts earlier op-results inside the current multi-step exchange while keeping the latest op-result', async () => {
+    const l = makeLedger(3000);
+    l.add({ type: 'user', label: 'why repeated ops?', role: 'user', text: 'why?' });
+    l.add({ type: 'assistant', label: 'read 1', role: 'assistant', text: '```da_ops\n{"ops":[]}\n```' });
+    const r1 = l.add({ type: 'op-result', label: 'batch 1', role: 'user', text: 'a'.repeat(6000) });
+    l.add({ type: 'assistant', label: 'read 2', role: 'assistant', text: '```da_ops\n{"ops":[]}\n```' });
+    const r2 = l.add({ type: 'op-result', label: 'batch 2', role: 'user', text: 'b'.repeat(6000) });
+    l.add({ type: 'assistant', label: 'read 3', role: 'assistant', text: '```da_ops\n{"ops":[]}\n```' });
+    const r3 = l.add({ type: 'op-result', label: 'batch 3', role: 'user', text: 'c'.repeat(4000) });
+
+    const res = await compact(l, deps);
+    expect(res.freed).toBeGreaterThan(0);
+    expect(l.get(r1.id)).toBeUndefined();
+    expect(l.get(r2.id)).toBeUndefined();
+    expect(l.get(r3.id)).toBeDefined();
+    expect(l.tokens).toBeLessThanOrEqual(Math.floor(l.limit * (l.compactAt - 0.15)));
+  });
+
+  it('uses the active model id instead of gpt-5-mini when summarizing against a custom baseURL (--baffle)', async () => {
+    const l = makeLedger(800);
+    for (let i = 0; i < 6; i++) {
+      l.add({ type: 'user', label: `q${i}`, role: 'user', text: `question ${i} `.repeat(40) });
+      l.add({ type: 'assistant', label: `a${i}`, role: 'assistant', text: `answer ${i} `.repeat(40) });
+    }
+    const requestedModels = [];
+    await compact(l, {
+      cfg: {
+        provider: 'openai',
+        baseURL: 'http://127.0.0.1:8090/v1',
+        model: { id: 'ripple-65b-preview' },
+      },
+      makeProvider: (m) => {
+        requestedModels.push(m);
+        return {
+          async *send() {
+            yield { t: 'text', delta: 'baffle summary' };
+          },
+        };
+      },
+    });
+    expect(requestedModels).toEqual(['ripple-65b-preview']);
+  });
 });
 
 describe('manual context management', () => {

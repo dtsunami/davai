@@ -148,4 +148,99 @@ describe('the harness stops a runaway generation', () => {
     const text = JSON.stringify(agent.ledger.toMessages());
     expect(text).not.toMatch(/"desc": "desc"/);
   });
+
+  it('aborts a runaway phrase cycle in the thinking channel too (session 2368d0dbf2)', async () => {
+    let aborted = false;
+    const p = {
+      async *send({ signal }) {
+        yield { t: 'usage', in: 1000, out: 50, cacheRead: 0, cacheWrite: 0 };
+        for (let i = 0; i < 10_000; i++) {
+          if (signal?.aborted) {
+            aborted = true;
+            const e = new Error('aborted');
+            e.cancelled = true;
+            throw e;
+          }
+          yield { t: 'thinking', delta: '- `davai/src/harness/tx.js` — `opDaTx`.\n' };
+          await Promise.resolve();
+        }
+      },
+    };
+    const agent = makeAgent(p);
+    const errors = [];
+    agent.on('error', (e) => errors.push(e));
+    await agent.run('check progress');
+
+    expect(aborted).toBe(true);
+    expect(agent.degenerate?.channel).toBe('thinking');
+    expect(errors).toHaveLength(1);
+    expect(errors[0].message).toMatch(/thinking, ~\d+ repeats/);
+  });
+
+  it('skips 100% duplicate read batches, collapses out-of-EOF read floods, and slides >10m throughput buckets without OOM', async () => {
+    const { formatResults } = await import('../src/agent/ops/executor.js');
+    const { ThroughputTracker } = await import('../src/ui/throughput.js');
+    const { wrapTail } = await import('../src/ui/ThinkingBox.jsx');
+
+    // 1. Out-of-EOF read flood collapser (34 slices past EOF -> 1 summary line)
+    const eofFormatted = formatResults({
+      status: 'ok',
+      errors: [],
+      results: [
+        { index: 0, op: 'read', ok: true, result: { path: 'loop.js', lines: [1, 50], totalLines: 50, content: 'ok' } },
+        ...Array.from({ length: 10 }, (_, k) => ({
+          index: k + 1,
+          op: 'read',
+          ok: true,
+          result: {
+            path: 'loop.js',
+            lines: [100 + k * 50, 50],
+            totalLines: 50,
+            content: '',
+            note: `file has only 50 lines (requested start ${100 + k * 50})`,
+          },
+        })),
+      ],
+    });
+    expect(eofFormatted).toContain('[2..10] read: 9 redundant out-of-EOF slice(s) on loop.js omitted');
+
+    // 2. Duplicate read batch circuit breaker
+    fs.writeFileSync(path.join(base, 'a.js'), 'export const x = 1;\n', 'utf8');
+    let callN = 0;
+    const dupProvider = {
+      sent: [],
+      async *send({ messages }) {
+        this.sent.push(JSON.parse(JSON.stringify(messages)));
+        const idx = callN++;
+        if (idx === 0 || idx === 1) {
+          yield { t: 'text', delta: '```da_ops\n{"ops":[{"op":"read","path":"a.js","lines":[1,20]}]}\n```' };
+        } else {
+          yield { t: 'text', delta: 'Synthesized from context.' };
+        }
+        yield { t: 'stop', reason: 'end_turn' };
+      },
+    };
+    const agent = makeAgent(dupProvider);
+    const warnings = [];
+    agent.on('warning', (w) => warnings.push(w.message));
+    await agent.run('inspect a.js');
+    expect(warnings.some((w) => /skipped duplicate read batch/.test(w))).toBe(true);
+    expect(JSON.stringify(dupProvider.sent[2])).toContain('[DUPLICATE_READS_SKIPPED]');
+
+    // 3. ThroughputTracker >600s sliding window (never piles minutes into bucket[599] as 3885 tok/s!)
+    const t0 = 1_000_000;
+    const tracker = new ThroughputTracker({ bucketMs: 1000, maxBuckets: 10, startedAt: t0 });
+    tracker.startTurn({ now: t0 });
+    for (let sec = 0; sec < 25; sec++) {
+      tracker.record('thinking', 'abcd '.repeat(16), t0 + sec * 1000);
+    }
+    const snap = tracker.snapshot(t0 + 24_500);
+    expect(snap.currentTps).toBeLessThan(40);
+    expect(snap.currentTps).toBeGreaterThan(10);
+
+    // 4. ThinkingBox wrapTail stays O(1) on 150 KB buffers
+    const huge = ('- `davai/src/harness/tx.js` — `opDaTx`.\n').repeat(4000);
+    const lines = wrapTail(huge, 80, 6);
+    expect(lines).toHaveLength(6);
+  });
 });

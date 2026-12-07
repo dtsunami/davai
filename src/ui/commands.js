@@ -21,7 +21,11 @@ const HELP = `Commands
   sh <cmd>            run a shell command; output is added to context (sudo asks for a password)
   tx <code>           run JS in the CoW tx REPL (queues for next turn boundary if busy)
   /tx [on|off|code]   toggle LLM Code Mode, open the tx REPL pane, or run/inspect tx
+  /think [off|2k|auto] set or inspect thinking token budget (also mouse wheel / alt+↑↓)
+  /budget [thk] [out] set thinking & max output budgets live (shift+wheel adjusts out)
+  /act [steer note]   stop thinking & act immediately on KV cache (also ctrl+f / middle-click)
   /model [id|query]   model and settings pane (--save to remember it for next time)
+  /bridge             embedded Baffle E2EE Modal GPU telemetry & worker logs (also ctrl+b)
   /tps                token/s and time-to-first-token, per turn and per model (also ctrl+t)
   /context            context breakdown (also ctrl+g)
   /artifacts          artifacts from this session (also ctrl+a)
@@ -51,6 +55,7 @@ Keys
   ctrl+w, alt+d       kill word backward / forward (ctrl+k / ctrl+u kill line, ctrl+y yank)
   ctrl+r              reverse incremental history search
   tab / shift+tab     complete & cycle commands, subcommands, scripts, and paths
+  ctrl+f, wheel       act now (cut <think>) / step thinking & output budgets (alt+↑/↓)
   ctrl+s / ctrl+x     toggle shell mode / Code Mode tx REPL
   ctrl+t / ctrl+g     throughput pane / context pane
   shift+enter         newline instead of submit
@@ -309,6 +314,12 @@ export async function handleCommand(text, deps) {
       setPane('model');
       return { handled: true };
     }
+
+    case 'bridge':
+    case 'baffle':
+    case 'gpu':
+      setPane('bridge');
+      return { handled: true };
 
     case 'tps':
     case 'throughput':
@@ -1188,7 +1199,73 @@ export async function handleCommand(text, deps) {
       return { handled: true };
     }
 
+    case 'act': {
+      if (!session.agent?.busy) {
+        push({ type: 'warning', message: 'nothing is running right now' });
+        return { handled: true };
+      }
+      const res = session.agent.actNow(arg);
+      push({
+        type: 'notice',
+        message: res.ok
+          ? `cutting <think> (${res.mode}) — acting immediately${arg ? `: ${arg}` : ''}`
+          : 'could not trigger act-now',
+      });
+      return { handled: true };
+    }
+
+    case 'think':
+    case 'budget': {
+      const {
+        formatThinkBudget,
+        parseOutBudget,
+        parseThinkBudget,
+        sendBridgeControl,
+      } = await import('./budgets.js');
+      const parts = arg.split(/\s+/).filter(Boolean);
+      if (!parts.length) {
+        push({
+          type: 'info',
+          text: [
+            `Budgets`,
+            `  think budget   ${formatThinkBudget(cfg.thinkBudget)}  (mouse wheel or alt+↑/↓; /think off | 512 | 2k | 8k | auto)`,
+            `  output budget  ${formatTokens(cfg.maxTokens)} / ${formatTokens(cfg.model?.maxOutput || 65536)}  (shift+wheel or alt+shift+↑/↓; /budget <think> <out>)`,
+          ].join('\n'),
+        });
+        return { handled: true };
+      }
+      const nextThink = parseThinkBudget(parts[0]);
+      if (nextThink === undefined) {
+        push({
+          type: 'warning',
+          message: `invalid thinking budget "${parts[0]}" — expected off, auto, or token count like 512, 2k, 8k`,
+        });
+        return { handled: true };
+      }
+      cfg.thinkBudget = nextThink;
+      if (parts[1]) {
+        const nextOut = parseOutBudget(parts[1], cfg.model?.maxOutput || 65536);
+        if (nextOut === undefined) {
+          push({ type: 'warning', message: `invalid output budget "${parts[1]}" — expected e.g. 4k, 16k, 64k` });
+          return { handled: true };
+        }
+        cfg.maxTokens = nextOut;
+      }
+      sendBridgeControl(session, {
+        action: 'set_budgets',
+        thinkBudget: cfg.thinkBudget,
+        maxTokens: cfg.maxTokens,
+      });
+      refresh();
+      push({
+        type: 'notice',
+        message: `budgets → think:${formatThinkBudget(cfg.thinkBudget)} · out:${formatTokens(cfg.maxTokens)}`,
+      });
+      return { handled: true };
+    }
+
     case 'config': {
+      const { formatThinkBudget } = await import('./budgets.js');
       const lines = [
         'Configuration',
         // Where a setting came from is half the answer whenever it is not what the
@@ -1197,6 +1274,7 @@ export async function handleCommand(text, deps) {
         `  provider       ${cfg.provider}${origin(cfg, 'DAVAI_PROVIDER')}`,
         `  model          ${cfg.model.id}${origin(cfg, 'DAVAI_MODEL')}${cfg.model.unverified ? ' (unverified — not in the local registry)' : ''}`,
         `  context limit  ${formatTokens(cfg.contextLimit)}`,
+        `  think budget   ${formatThinkBudget(cfg.thinkBudget)}`,
         `  max output     ${formatTokens(cfg.maxTokens)}`,
         `  effort         ${cfg.effort}`,
         `  compact at     ${Math.round(cfg.compactAt * 100)}%`,

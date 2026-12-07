@@ -214,6 +214,18 @@ describe('shell and slash autocomplete + Tab/Shift+Tab cycling', () => {
     const r3 = completeInput('/yolo o', 7, session);
     expect(r3.hint).toContain('on');
     expect(r3.hint).toContain('off');
+
+    const rThink = completeInput('/think a', 8, session);
+    expect(rThink.value).toBe('/think auto ');
+
+    const rBudget = completeInput('/budget 2k 64', 13, session);
+    expect(rBudget.value).toBe('/budget 2k 64k ');
+
+    // Ctrl+F (`\x06`) moves forward 1 char when not reserved, and emits `{ type: 'ctrl', key: 'f' }` when reserved
+    const { state: fwd } = runKeys('abcd', ['\x1b[H', '\x06']);
+    expect(fwd.cursor).toBe(1);
+    const { effects: actEff } = runKeys('abcd', ['\x06'], { reservedCtrl: new Set(['f']) });
+    expect(actEff).toEqual([{ type: 'ctrl', key: 'f' }]);
   });
 
   it('completes git subcommands, npm run scripts from package.json, and file paths in shell mode', () => {

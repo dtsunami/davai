@@ -108,6 +108,9 @@ export class Agent extends EventEmitter {
     this.prompts = deps.cfg?.prompts || DEFAULT_PROMPTS;
     this.busy = false;
     this.controller = null;
+    this.streamController = null;
+    this.inThinkingPhase = false;
+    this.preemptReason = null;
     // nudges/nudgesWasted measure the stalled() heuristic: a nudge that produced ops was
     // a real stall caught, one that produced another bare conclusion was a false
     // positive and cost a turn. The rule is English-only regex matching, so the only
@@ -222,30 +225,75 @@ export class Agent extends EventEmitter {
   }
 
   cancel() {
+    this.preemptReason = null;
+    this.streamController?.abort();
     this.controller?.abort();
   }
 
   /**
-   * Queue a correction from the operator while a run is in flight.
+   * Immediately cut `<think>` deliberation and transition to acting/answering (`Ctrl+F`,
+   * middle-click, `/act`, or live `thinkBudget` wheel-down cap).
    *
-   * Applied at the next step boundary rather than interrupting the request in progress:
-   * aborting mid-stream would throw away tokens already paid for, and the model cannot
-   * act on anything until it is between turns anyway. Any pastes or media segments the
-   * steer carries ride along with it and enter the ledger at the same boundary —
-   * inserting a user-role paste segment mid-turn before the assistant's own turn has
-   * been added would put the attachment *ahead* of the response it was reacting to.
+   * On a Baffle Modal E2EE bridge (`this.onBridgeControl`), cuts `<think>` inside the
+   * SAME turn via KV-cached `prefill_thinking` (~40ms TTFT). On cloud providers, aborts
+   * the in-flight stream via `this.streamController` and immediately re-fires at minimal
+   * reasoning effort without cancelling the run.
+   */
+  actNow(steerText = '') {
+    if (!this.busy) return { ok: false, mode: 'idle' };
+    const cleanSteer = String(steerText || '').trim();
+    if (this.inThinkingPhase && typeof this.onBridgeControl === 'function') {
+      const bridgeRes = this.onBridgeControl({ action: 'act_now', steerNote: cleanSteer });
+      if (bridgeRes?.handledInStream) {
+        if (cleanSteer) {
+          this.log.event('steer', { text: cleanSteer, inStream: true });
+        }
+        return { ok: true, mode: 'in-stream-kv' };
+      }
+    }
+    if (cleanSteer) {
+      this.steers.push({ text: cleanSteer, segments: [] });
+      this.emit('steer-queued', { text: cleanSteer, queued: this.steers.length });
+    }
+    this.preemptReason = cleanSteer ? 'steer' : 'act-now';
+    if (this.cfg) this.cfg._skipThinkingOnce = true;
+    this.streamController?.abort();
+    return { ok: true, mode: 'preempt-turn' };
+  }
+
+  /**
+   * Queue or immediately preempt with a correction from the operator while a run is in flight.
    *
-   * When no run is in flight the caller should submit normally — there is nothing to steer.
+   * - If the model is still in `<think>` (0 visible output/ops yet, and no paste attachments
+   *   need ordering after an assistant turn), OR if the operator prefixes `!<text>` / passes
+   *   `opts.preempt === true`, preempts immediately (`actNow` on KV cache or `streamController`
+   *   abort) so there is zero waiting for an obsolete turn to finish!
+   * - Otherwise (visible `da_ops`/prose already streaming without `!`), queues for the step boundary.
    *
    * @param {string} text
    * @param {object[]} [segments]  paste/media segments to add right before the steer
-   * @returns {boolean} true if it was queued
+   * @param {{preempt?: boolean}} [opts]
+   * @returns {boolean} true if it was accepted
    */
-  steer(text, segments = []) {
-    const trimmed = String(text || '').trim();
+  steer(text, segments = [], opts = {}) {
+    const rawTrimmed = String(text || '').trim();
+    const bangPreempt = rawTrimmed.startsWith('!') && rawTrimmed.length > 1;
+    const trimmed = bangPreempt ? rawTrimmed.slice(1).trim() : rawTrimmed;
     if ((!trimmed && !segments.length) || !this.busy) return false;
+
+    const wantPreempt = Boolean(opts?.preempt || bangPreempt || (this.inThinkingPhase && !segments.length));
+    if (wantPreempt && trimmed && !segments.length) {
+      this.actNow(trimmed);
+      return true;
+    }
+
     this.steers.push({ text: trimmed, segments });
     this.emit('steer-queued', { text: trimmed, queued: this.steers.length });
+    if (wantPreempt) {
+      this.preemptReason = 'steer';
+      if (this.cfg) this.cfg._skipThinkingOnce = true;
+      this.streamController?.abort();
+    }
     return true;
   }
 
@@ -529,6 +577,11 @@ export class Agent extends EventEmitter {
       let nudgedAt = -1;
       let empties = 0;
       let streamNudges = 0;
+      let lastFailedShellCmd = '';
+      let repeatedFailedShellCount = 0;
+      let duplicateReadBlocks = 0;
+      let consecutiveReadOnlyTurns = 0;
+      const seenReadSlices = new Set();
       /**
        * Rejected/rolled-back or parse-failed turn pairs waiting for a clean recovery
        * step before their multi-kilobyte payloads are compressed into 1-line stubs.
@@ -560,6 +613,27 @@ export class Agent extends EventEmitter {
         if (this.ledger.shouldCompact) await this.#compact();
 
         const turn = await this.#streamTurn();
+        if (this.cfg?._skipThinkingOnce && !turn.preempted) {
+          delete this.cfg._skipThinkingOnce;
+        }
+        if (turn.preempted) {
+          const pReason = turn.preemptReason;
+          if (pReason === 'act-now' && !this.steers.length) {
+            const thoughtNote = turn.thinking
+              ? `[Operator pressed Act Now after ${turn.thinking.length.toLocaleString()} chars of reasoning — skip further deliberation and emit your da_ops batch or direct answer immediately.]`
+              : '[Operator pressed Act Now — emit your da_ops batch or direct answer immediately.]';
+            this.ledger.add({ type: 'assistant', label: 'interrupted thinking', role: 'assistant', text: '(thinking interrupted by operator)' });
+            this.ledger.add({ type: 'op-result', label: 'act now', role: 'user', text: thoughtNote });
+          } else if ((turn.text || '').trim()) {
+            this.ledger.add({
+              type: 'assistant',
+              label: 'preempted turn',
+              role: 'assistant',
+              text: `${turn.text.trim()}\n\n[interrupted mid-stream by operator steer]`,
+            });
+          }
+          continue;
+        }
         if (turn.cancelled) {
           // An abort the guard caused, not one the operator asked for. Reported as an
           // error because nothing ran and the turn's output is garbage, and named so the
@@ -793,10 +867,149 @@ export class Agent extends EventEmitter {
           return;
         }
 
-        const execOut = await this.#executeOps(
-          ops,
-          native.ops ? salvageNote(native.unusable) : '',
-        );
+        // Circuit breaker before human approval: if the model re-submits the exact same
+        // `shell` command that just failed on the previous step (e.g. `2>/dev/null | tail -5`
+        // exiting 255 on Windows cmd.exe), reject it immediately instead of nagging the
+        // operator to re-approve a broken command in an infinite loop!
+        const normPreview = normalizeBatch(ops);
+        const repeatedShell =
+          !normPreview.errors.length &&
+          lastFailedShellCmd &&
+          normPreview.ops.find((o) => o.op === 'shell' && o.cmd.trim() === lastFailedShellCmd);
+        if (repeatedShell) {
+          repeatedFailedShellCount++;
+          if (repeatedFailedShellCount >= 2) {
+            this.emit('error', {
+              message:
+                `Stopped repeated failing shell command loop (${JSON.stringify(lastFailedShellCmd.slice(0, 80))}).`,
+            });
+            return;
+          }
+          const winHint =
+            process.platform === 'win32' && /\/dev\/null|\|\s*(?:tail|head)\b/.test(lastFailedShellCmd)
+              ? ' On Windows cmd.exe, `/dev/null` ("The system cannot find the path specified", exit 255) and Unix `tail`/`head` do not exist — use dedicated `read`/`grep`/`list`/`tx` ops or plain `git diff --stat` without `2>/dev/null | tail`.'
+              : '';
+          const blockMsg =
+            `BATCH REJECTED — shell command ${JSON.stringify(lastFailedShellCmd)} already failed on the previous step and was blocked before approval.${winHint} Do NOT re-run the identical command; fix the command, use file/tx ops, or state your conclusion from what you already read.`;
+          this.emit('warning', {
+            message: `blocked repeated failing shell command (${lastFailedShellCmd.slice(0, 60)})`,
+          });
+          const blockSeg = this.ledger.add({
+            type: 'op-result',
+            label: 'repeated failed shell blocked',
+            role: 'user',
+            text: opsResultPrompt(`\`\`\`da_results\n${blockMsg}\n\`\`\``, this.prompts),
+          });
+          pendingFailedTurns.push({
+            assistantId: assistantSeg.id,
+            resultId: blockSeg.id,
+            prose: prose || '',
+            summary: `repeated failing shell command blocked (${firstLine(lastFailedShellCmd)})`,
+            label: 'repeated shell (compressed)',
+          });
+          continue;
+        }
+
+        // Guard against compulsive duplicate-read loops (e.g. re-reading the exact same
+        // file slices 3 turns in a row until context bloats to 130k+ tokens and collapses!):
+        const allPureReads =
+          !normPreview.errors.length &&
+          normPreview.ops.length > 0 &&
+          normPreview.ops.every((o) => o.op === 'read');
+        const readKeys = allPureReads
+          ? normPreview.ops.map((o) => {
+              let normPath = o.path;
+              try {
+                normPath = this.sandbox.rel(this.sandbox.resolveForRead(o.path));
+              } catch {
+                /* let executeBatch report missing path */
+              }
+              return `${normPath}:${o.lines ? `${o.lines[0]}-${o.lines[1]}` : 'ALL'}`;
+            })
+          : [];
+        const allReadsAlreadySeen =
+          allPureReads &&
+          readKeys.every((rk) => {
+            const colon = rk.lastIndexOf(':');
+            const base = rk.slice(0, colon);
+            return seenReadSlices.has(rk) || seenReadSlices.has(`${base}:ALL`);
+          });
+
+        if (allReadsAlreadySeen) {
+          duplicateReadBlocks++;
+          if (duplicateReadBlocks >= 3) {
+            if (this.#overBudget()) return;
+            this.emit('error', {
+              message:
+                'Stopped duplicate read loop — the model repeatedly requested file slices already in context without progressing.',
+            });
+            return;
+          }
+          const dupPaths = [...new Set(normPreview.ops.map((o) => o.path))].slice(0, 5).join(', ');
+          this.emit('warning', {
+            message: `skipped duplicate read batch (${dupPaths} already in context)`,
+          });
+          const skipBlock =
+            '```da_results\n' +
+            `[DUPLICATE_READS_SKIPPED] Every file slice in this batch (${dupPaths}) is ALREADY verbatim in your conversation context above.\n` +
+            'Do NOT re-read files you have already read. Synthesize your answer in plain prose now (or emit the next non-duplicate edit/action).\n' +
+            '```';
+          const skipSeg = this.ledger.add({
+            type: 'op-result',
+            label: 'duplicate reads skipped',
+            role: 'user',
+            text: opsResultPrompt(skipBlock, this.prompts),
+          });
+          pendingFailedTurns.push({
+            assistantId: assistantSeg.id,
+            resultId: skipSeg.id,
+            prose: prose || '',
+            summary: `duplicate read batch skipped (${dupPaths})`,
+            label: 'duplicate reads (compressed)',
+          });
+          continue;
+        }
+        duplicateReadBlocks = 0;
+
+        const isReadOnlyBatch =
+          !normPreview.errors.length &&
+          normPreview.ops.length > 0 &&
+          normPreview.ops.every((o) => o.op === 'read' || o.op === 'list' || o.op === 'grep' || o.op === 'glob');
+        if (isReadOnlyBatch) {
+          consecutiveReadOnlyTurns++;
+        } else if (!normPreview.errors.length) {
+          consecutiveReadOnlyTurns = 0;
+          seenReadSlices.clear();
+        }
+        const convergeNote =
+          consecutiveReadOnlyTurns >= 14
+            ? `[CONVERGENCE_REQUIRED] You have run ${consecutiveReadOnlyTurns} consecutive read-only turns. Stop reading and deliver your synthesis/answer now unless an edit was explicitly requested.`
+            : '';
+        const combinedNote = [native.ops ? salvageNote(native.unusable) : '', convergeNote]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const execOut = await this.#executeOps(ops, combinedNote);
+        if (execOut.status === 'ok' && !normPreview.errors.length) {
+          for (const o of normPreview.ops) {
+            if (o.op !== 'read') continue;
+            try {
+              const normPath = this.sandbox.rel(this.sandbox.resolveForRead(o.path));
+              seenReadSlices.add(`${normPath}:${o.lines ? `${o.lines[0]}-${o.lines[1]}` : 'ALL'}`);
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        if (execOut.failedShellCmd) {
+          if (execOut.failedShellCmd !== lastFailedShellCmd) {
+            lastFailedShellCmd = execOut.failedShellCmd;
+            repeatedFailedShellCount = 0;
+          }
+        } else if (execOut.status === 'ok') {
+          lastFailedShellCmd = '';
+          repeatedFailedShellCount = 0;
+        }
         if (execOut.status === 'cancelled') {
           this.emit('cancelled');
           return;
@@ -891,18 +1104,20 @@ export class Agent extends EventEmitter {
     let effort = this.cfg.effort;
     let attemptBase = 0;
 
+    if (this.cfg?._skipThinkingOnce && typeof this.makeProvider === 'function' && this.cfg?.model?.effort) {
+      effort = LOWER_EFFORT[LOWER_EFFORT[effort]] || LOWER_EFFORT[effort] || 'low';
+      provider = this.makeProvider(this.cfg.model.id, { effort });
+    }
+
     for (let demotion = 0; ; demotion++) {
       const turn = await this.#streamOnce(provider, messages, attemptBase);
       attemptBase += turn.attempts || 1;
-      // A cancelled turn is still billed for everything that streamed before the abort.
-      // Returning without accounting reported a killed turn as free — $0.0000 in the
-      // footer after a minute of output. Best-effort by nature: a provider that only
-      // sends usage at the end of the stream sends none at all on a mid-stream abort.
-      if (turn.cancelled || turn.stalledError) {
+      // A cancelled or preempted turn is still billed for everything that streamed before the abort.
+      if (turn.preempted || turn.cancelled || turn.stalledError) {
         if (turn.usage) this.#accountUsage(turn.usage);
-        if (turn.stalledError) {
+        if (turn.stalledError || turn.preempted) {
           this.emit('turn-end', {
-            text: turn.text,
+            text: turn.preempted ? '' : turn.text,
             usage: turn.usage,
             ttftMs: turn.ttftMs,
             durationMs: turn.durationMs,
@@ -1044,7 +1259,7 @@ export class Agent extends EventEmitter {
     let durationMs;
     // How much of the text channel the degeneracy guard has already seen, so the check
     // runs once per CHECK_EVERY characters rather than once per delta.
-    const checked = { text: 0 };
+    const checked = { text: 0, thinking: 0 };
     for (; ; attempt++) {
       // Opened before the request: from here on, everything streamed reaches disk as it
       // arrives rather than at turn end (session/stream.js).
@@ -1071,15 +1286,20 @@ export class Agent extends EventEmitter {
           parts: outgoingMedia,
         });
       }
+      const reqAc = new AbortController();
+      const onRunAbort = () => reqAc.abort();
+      if (this.controller.signal.aborted) reqAc.abort();
+      else this.controller.signal.addEventListener('abort', onRunAbort, { once: true });
+      this.streamController = reqAc;
+      this.inThinkingPhase = false;
+      this.preemptReason = null;
+
       try {
         for await (const ev of provider.send({
           system: this.ledger.system,
           messages,
-          signal: this.controller.signal,
+          signal: reqAc.signal,
         })) {
-          // Time to first token is the arrival of the first byte the model produced on
-          // either channel, not the first *text* byte: on a reasoning model the thinking
-          // starts long before the answer does, and that gap is the interesting one.
           if (firstDeltaAt === null && (ev.t === 'text' || ev.t === 'thinking')) {
             firstDeltaAt = Date.now();
             this.log.flight?.mark('llm:streaming', {
@@ -1091,6 +1311,7 @@ export class Agent extends EventEmitter {
           }
           switch (ev.t) {
             case 'text':
+              this.inThinkingPhase = false;
               text += ev.delta;
               this.log.flight?.touch();
               this.log.stream?.write('text', ev.delta);
@@ -1101,10 +1322,23 @@ export class Agent extends EventEmitter {
               }
               break;
             case 'thinking':
+              if (!text.length) this.inThinkingPhase = true;
               thinking += ev.delta;
               this.log.flight?.touch();
               this.log.stream?.write('thinking', ev.delta);
               this.emit('thinking', ev.delta);
+              if (
+                this.cfg?.thinkBudget > 0 &&
+                !text.length &&
+                !this.preemptReason &&
+                Math.ceil(thinking.length / 3.8) >= this.cfg.thinkBudget
+              ) {
+                this.actNow('');
+              }
+              if (thinking.length - checked.thinking >= REPEAT_CHECK_EVERY) {
+                checked.thinking = thinking.length;
+                this.#guardRepetition('thinking', thinking, { minPeriod: 2 });
+              }
               break;
             case 'usage':
               usage = ev;
@@ -1117,8 +1351,6 @@ export class Agent extends EventEmitter {
               break;
           }
         }
-        // Computed once the stream is over rather than per delta: nothing reads ttftMs
-        // until the turn ends, and the first delta's arrival is all the state needed.
         ttftMs = firstDeltaAt === null ? null : firstDeltaAt - requestAt;
         durationMs = Date.now() - requestAt;
         this.log.flight?.mark('llm:stream-done', {
@@ -1131,23 +1363,34 @@ export class Agent extends EventEmitter {
         });
         break;
       } catch (err) {
+        const wasPreempted = Boolean(this.preemptReason && !this.controller.signal.aborted);
         this.log.flight?.note('llm:stream-error', {
           turn: this.stats.turns,
           attempt: attemptBase + attempt,
           cancelled: Boolean(err?.cancelled),
+          preempted: wasPreempted,
           status: err?.status ?? null,
           message: err?.message,
         });
-        // Close the stream record first: it holds the deltas themselves, and every path
-        // out of this catch either returns, throws or retries.
         this.log.stream?.end({
-          status: err?.cancelled ? 'cancelled' : 'error',
-          ...(err?.message ? { error: err.message } : {}),
+          status: wasPreempted ? 'preempted' : err?.cancelled ? 'cancelled' : 'error',
+          ...(err?.message && !wasPreempted ? { error: err.message } : {}),
         });
-        // The full provider response, beside the request that drew it. `message` is
-        // condensed to 300 chars by wrapError and the nested original lives in `detail`,
-        // which nothing logged until now — on a rejected attachment that is exactly where
-        // the reason sits.
+        if (wasPreempted) {
+          const pReason = this.preemptReason;
+          this.preemptReason = null;
+          this.#logPartial(`preempted:${pReason}`, text, thinking);
+          return {
+            preempted: true,
+            preemptReason: pReason,
+            text,
+            thinking,
+            usage,
+            attempts: attempt + 1,
+            ttftMs: firstDeltaAt === null ? null : firstDeltaAt - requestAt,
+            durationMs: Date.now() - requestAt,
+          };
+        }
         if (!err?.cancelled) {
           this.log.event('provider-error', {
             attempt: attemptBase + attempt,
@@ -1159,9 +1402,6 @@ export class Agent extends EventEmitter {
             ...(outgoingMedia.length ? { ledgerMedia: outgoingMedia } : {}),
           });
         }
-        // If the stream dropped *after* emitting a complete, valid `da_ops` block (e.g.
-        // Node undici `terminated` right as the HTTP chunked trailer closes), salvage the
-        // turn instead of failing the run or duplicating prose on a retry.
         if (!err?.cancelled && text.trim()) {
           const salvaged = extract(text);
           if (salvaged.ops && !salvaged.parseError) {
@@ -1184,8 +1424,6 @@ export class Agent extends EventEmitter {
             break;
           }
         }
-        // Whatever streamed before the failure is otherwise lost: the assistant event
-        // below is never reached, and the UI drops the partial turn on cancel.
         this.#logPartial(err?.cancelled ? 'cancelled' : 'error', text, thinking, err);
         if (err?.cancelled) return { cancelled: true, text, usage, attempts: attempt + 1 };
         // Retry a transient failure when no visible text was emitted yet (or when only
@@ -1219,6 +1457,10 @@ export class Agent extends EventEmitter {
         this.log.event('provider-retry', { attempt: attempt + 1, waitMs, message: err.message });
         if (!(await this.#wait(waitMs)))
           return { cancelled: true, text, usage, attempts: attempt + 1 };
+      } finally {
+        this.controller.signal.removeEventListener('abort', onRunAbort);
+        if (this.streamController === reqAc) this.streamController = null;
+        this.inThinkingPhase = false;
       }
     }
 
@@ -1247,9 +1489,9 @@ export class Agent extends EventEmitter {
    * usually lost the thread of the task, and the operator is the right one to decide
    * what to do about it.
    */
-  #guardRepetition(channel, buf) {
+  #guardRepetition(channel, buf, opts) {
     if (this.degenerate) return;
-    const hit = detectRepetition(buf);
+    const hit = detectRepetition(buf, opts);
     if (!hit) return;
     this.degenerate = { period: hit.period, repeats: hit.repeats, channel, turn: this.stats.turns };
     this.emit('warning', {
@@ -1458,13 +1700,16 @@ export class Agent extends EventEmitter {
     });
 
     if (this.controller.signal.aborted) return { status: 'cancelled', resultId: resultSeg.id };
-    const shellStopped = (outcome.errors || []).some((e) => e.op === 'shell');
+    const failedShellErr = (outcome.errors || []).find((e) => e.op === 'shell');
+    const shellStopped = Boolean(failedShellErr);
+    const failedShellOp = failedShellErr ? ops[failedShellErr.index] : null;
     const zeroEffectFailure =
       outcome.status === 'plan-failed' || (outcome.status === 'apply-failed' && !shellStopped);
     return {
       status: outcome.status,
       resultId: resultSeg.id,
       zeroEffectFailure,
+      ...(failedShellOp?.cmd ? { failedShellCmd: failedShellOp.cmd.trim() } : {}),
       ...(zeroEffectFailure ? { failureSummary: summarizeBatchErrors(outcome.errors) } : {}),
     };
   }
@@ -1609,9 +1854,18 @@ function streamStallPrompt(errorMessage) {
 
 /** The assistant text as context should hold it, given what its native calls became. */
 function assistantText(text, native) {
-  const body = (text || '').trim();
-  if (native.block) return body ? `${text}\n\n${native.block}` : native.block;
-  if (body) return text;
+  const cleaned =
+    typeof text === 'string' && text.includes('// [aborted: repeated op]')
+      ? text
+          .replace(
+            /(?:^|\n)[ \t]*(`{3,}|~{3,})[ \t]*(?:da_ops|bf_ops)[ \t]*\r?\n[\s\S]*?\/\/ \[aborted: repeated op\]\r?\n[ \t]*\1[ \t]*\r?\n(?:[^\n]*\r?\n)?/gi,
+            '\n',
+          )
+          .replace(/^\n+/, '')
+      : text;
+  const body = (cleaned || '').trim();
+  if (native.block) return body ? `${cleaned}\n\n${native.block}` : native.block;
+  if (body) return cleaned;
   // Never an empty segment (Anthropic rejects one): say what the turn consisted of.
   return `(no text; native tool call: ${native.report.map((r) => r.name).join(', ')})`;
 }
@@ -1673,14 +1927,14 @@ function summarizeBatchErrors(errors = []) {
  *
  * @returns {{period: number, repeats: number, unit: string}|null}
  */
-export function detectRepetition(text) {
+export function detectRepetition(text, { minPeriod = 1 } = {}) {
   if (text.length < REPEAT_WINDOW) return null;
   const tail = text.slice(-REPEAT_WINDOW);
   const probe = tail.slice(-REPEAT_PROBE);
   const at = tail.lastIndexOf(probe, tail.length - REPEAT_PROBE - 1);
   if (at < 0) return null;
   const period = tail.length - REPEAT_PROBE - at;
-  if (period < 1 || period > REPEAT_MAX_PERIOD) return null;
+  if (period < minPeriod || period > REPEAT_MAX_PERIOD) return null;
   if (tail.length / period < REPEAT_MIN_REPEATS) return null;
   if (tail.slice(period) !== tail.slice(0, -period)) return null;
   return { period, repeats: Math.floor(tail.length / period), unit: tail.slice(-period) };

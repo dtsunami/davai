@@ -23,7 +23,7 @@ import {
  * Aliases the switch in commands.js accepts but HELP does not list. They are worth
  * completing and not worth documenting twice.
  */
-const ALIASES = ['/perf', '/throughput', '/speed', '/quit', '/q', '/?', '/providers', '/profile', '/repl', '/flight'];
+const ALIASES = ['/perf', '/throughput', '/speed', '/quit', '/q', '/?', '/providers', '/profile', '/repl', '/flight', '/baffle', '/gpu'];
 
 /**
  * Derived from the same table the help text and the web client use, rather than kept
@@ -222,6 +222,15 @@ function completeSlashArgs(value, cursor, session, { cwd } = {}) {
     case '/tx':
     case '/repl':
       return matchWords(['on', 'off', '--prompt', '--state', '--clear-state']);
+
+    case '/think':
+      return matchWords(['off', '256', '512', '1k', '2k', '4k', '8k', '16k', '32k', 'auto']);
+
+    case '/budget':
+      if (priorWords.length === 0) {
+        return matchWords(['off', '512', '1k', '2k', '4k', '8k', '16k', '32k', 'auto']);
+      }
+      return matchWords(['1k', '2k', '4k', '8k', '16k', '32k', '64k', '128k']);
 
     case '/yolo':
       return matchWords(['on', 'off']);

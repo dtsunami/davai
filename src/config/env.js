@@ -436,6 +436,17 @@ export function loadConfig(opts = {}) {
     roDirs,
     effort,
     maxTokens,
+    thinkBudget: (() => {
+      const rawTb = merged.DAVAI_THINK_BUDGET ?? merged.BAFFLE_THINK_BUDGET;
+      if (rawTb === undefined || String(rawTb).trim() === '' || /^(?:auto|max|inf)$/i.test(String(rawTb).trim())) {
+        return null;
+      }
+      if (/^(?:0|off|none|false)$/i.test(String(rawTb).trim())) return 0;
+      const m = /^(\d+(?:\.\d+)?)\s*([km])?$/i.exec(String(rawTb).trim());
+      if (!m) return null;
+      const mult = m[2]?.toLowerCase() === 'm' ? 1048576 : m[2]?.toLowerCase() === 'k' ? 1024 : 1;
+      return Math.max(64, Math.round(Number(m[1]) * mult));
+    })(),
     temperature:
       merged.DAVAI_TEMPERATURE === undefined || merged.DAVAI_TEMPERATURE === ''
         ? undefined

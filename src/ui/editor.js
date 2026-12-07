@@ -193,14 +193,49 @@ export function tokenizeRawInput(raw, pasteState) {
       flushText();
       const tail = s.slice(i);
 
+      // SGR Mouse tracking (`\x1b[<btn;cx;cyM` or `m`): wheel up/down adjusts thinking/output budgets
+      // on the fly, middle-click triggers `actNow`, and all other mouse clicks are swallowed cleanly!
+      const sgrMouse = tail.slice(1).match(/^\[<(\d+);(\d+);(\d+)([Mm])/);
+      if (sgrMouse) {
+        const btn = Number(sgrMouse[1]);
+        const isPress = sgrMouse[4] === 'M';
+        const shift = Boolean(btn & 4);
+        const alt = Boolean(btn & 8);
+        const ctrl = Boolean(btn & 16);
+        if (btn & 64) {
+          const dir = (btn & 1) === 1 ? 'down' : 'up';
+          events.push({ type: 'wheel', dir, shift, alt, ctrl });
+        } else if (isPress && (btn & 3) === 1 && !(btn & 32)) {
+          events.push({ type: 'middleClick' });
+        }
+        i += 1 + sgrMouse[0].length;
+        continue;
+      }
+
+      // Legacy X10 mouse sequence (`\x1b[M<cb><cx><cy>`) — consume all 6 bytes so nothing leaks to text
+      if (tail.startsWith('\x1b[M') && tail.length >= 6) {
+        const cb = tail.charCodeAt(3) - 32;
+        if (cb & 64) {
+          events.push({
+            type: 'wheel',
+            dir: (cb & 1) === 1 ? 'down' : 'up',
+            shift: Boolean(cb & 4),
+            alt: Boolean(cb & 8),
+            ctrl: Boolean(cb & 16),
+          });
+        }
+        i += 6;
+        continue;
+      }
+
       // Double-ESC + arrow (`\x1b\x1b[D` / `\x1b\x1b[C` — macOS Terminal Alt+Arrow)
       const dblArrow = tail[1] === '\x1b' ? tail.slice(2).match(/^\[([ABCD])/) : null;
       if (dblArrow) {
         const d = dblArrow[1];
         if (d === 'D') events.push({ type: 'wordLeft' });
         else if (d === 'C') events.push({ type: 'wordRight' });
-        else if (d === 'A') events.push({ type: 'up' });
-        else if (d === 'B') events.push({ type: 'down' });
+        else if (d === 'A') events.push({ type: 'budgetStep', target: 'think', dir: 'up' });
+        else if (d === 'B') events.push({ type: 'budgetStep', target: 'think', dir: 'down' });
         i += 2 + dblArrow[0].length;
         continue;
       }
@@ -214,11 +249,18 @@ export function tokenizeRawInput(raw, pasteState) {
         const mod = parts.length >= 2 ? parts[1] : 1;
         const hasWordMod = mod === 3 || mod === 4 || mod === 5 || mod === 6 || mod === 7 || mod === 8;
         const hasCtrl = mod === 5 || mod === 6 || mod === 7 || mod === 8;
+        const hasAlt = mod === 3 || mod === 4 || mod === 7 || mod === 8;
+        const hasShift = mod === 2 || mod === 4 || mod === 6 || mod === 8;
 
         if (final === 'D') events.push({ type: hasWordMod ? 'wordLeft' : 'left' });
         else if (final === 'C') events.push({ type: hasWordMod ? 'wordRight' : 'right' });
-        else if (final === 'A') events.push({ type: 'up', ctrl: hasCtrl });
-        else if (final === 'B') events.push({ type: 'down', ctrl: hasCtrl });
+        else if (final === 'A') {
+          if (hasAlt) events.push({ type: 'budgetStep', target: hasShift || hasCtrl ? 'out' : 'think', dir: 'up' });
+          else events.push({ type: 'up', ctrl: hasCtrl });
+        } else if (final === 'B') {
+          if (hasAlt) events.push({ type: 'budgetStep', target: hasShift || hasCtrl ? 'out' : 'think', dir: 'down' });
+          else events.push({ type: 'down', ctrl: hasCtrl });
+        }
         else if (final === 'H') events.push({ type: hasCtrl ? 'bufferStart' : 'home' });
         else if (final === 'F') events.push({ type: hasCtrl ? 'bufferEnd' : 'end' });
         else if (final === 'Z') events.push({ type: 'tab', shift: true });
@@ -332,7 +374,6 @@ export function tokenizeRawInput(raw, pasteState) {
     if (code < 32) {
       flushText();
       if (code === 2) events.push({ type: 'left' }); // Ctrl+B
-      else if (code === 6) events.push({ type: 'right' }); // Ctrl+F
       else if (code === 16) events.push({ type: 'up' }); // Ctrl+P
       else if (code === 14) events.push({ type: 'down' }); // Ctrl+N
       else if (code === 23) events.push({ type: 'killWordBack' }); // Ctrl+W
@@ -768,6 +809,26 @@ export function applyEditorEvent(state, ev, opts = {}) {
       return { state, effect: { type: 'paste', text: ev.text, bracketed: ev.bracketed } };
     }
 
+    case 'wheel': {
+      return {
+        state,
+        effect: {
+          type: 'budgetStep',
+          target: ev.shift || ev.ctrl || ev.alt ? 'out' : 'think',
+          dir: ev.dir,
+          via: 'wheel',
+        },
+      };
+    }
+
+    case 'budgetStep': {
+      return { state, effect: { type: 'budgetStep', target: ev.target, dir: ev.dir, via: 'key' } };
+    }
+
+    case 'middleClick': {
+      return { state, effect: { type: 'actNow', via: 'mouse' } };
+    }
+
     case 'ctrl': {
       if (reservedCtrl.has(ev.key)) {
         return { state, effect: { type: 'ctrl', key: ev.key } };
@@ -782,6 +843,10 @@ export function applyEditorEvent(state, ev, opts = {}) {
           const { end } = lineBounds(state.value, state.cursor);
           const target = state.cursor === end ? state.value.length : end;
           return { state: { ...state, cursor: target, preferredCol: null, cycle: null } };
+        }
+        case 'f': {
+          const c = nextCharIndex(state.value, state.cursor);
+          return { state: { ...state, cursor: c, preferredCol: null, cycle: null } };
         }
         case 'd': {
           if (state.cursor >= state.value.length) return { state };

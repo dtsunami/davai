@@ -48,6 +48,24 @@ export async function compact(ledger, { cfg, makeProvider, signal, onEvent }) {
     }
   }
 
+  // --- 1b. intra-exchange fallback when a single multi-step turn blows past target ---
+  // If the model chained several huge `read` batches inside one operator prompt, all of
+  // them sit inside `currentIds` and Step 1 freed nothing (`freed ~0 tokens` at 94%+ ctx).
+  // Evict earlier `op-result` batches from the current exchange while always protecting
+  // the newest `op-result` (the batch that just ran and needs to be answered next).
+  if (ledger.tokens > target) {
+    const inFlightResults = ledger.segments.filter(
+      (s) => s.type === 'op-result' && !s.pinned && currentIds.has(s.id),
+    );
+    const latestResultId = inFlightResults.at(-1)?.id;
+    for (const s of inFlightResults) {
+      if (ledger.tokens <= target) break;
+      if (s.id === latestResultId) continue;
+      ledger.drop(s.id);
+      actions.push(`dropped in-flight op-result #${s.id} (${s.label}, ~${cal(s.tokens)} tok)`);
+    }
+  }
+
   // --- 2. truncate shell and paste segments ---
   for (const s of [...ledger.segments].sort((a, b) => a.createdAt - b.createdAt)) {
     if (ledger.tokens <= target) break;
@@ -140,7 +158,11 @@ function currentExchangeIds(ledger) {
 }
 
 export async function summarize(transcript, { cfg, makeProvider, signal }) {
-  const model = SUMMARIZER_MODEL[cfg.provider];
+  // Custom OpenAI-compatible servers (`--baffle` vLLM bridges, local llama.cpp/vLLM,
+  // private proxies) serve only their loaded model and 404 on `gpt-5-mini`. Reuse the
+  // session's active model whenever a custom non-OpenRouter `baseURL` is configured.
+  const useActiveModel = Boolean(cfg.baseURL && cfg.provider !== 'openrouter' && cfg.model?.id);
+  const model = useActiveModel ? cfg.model.id : SUMMARIZER_MODEL[cfg.provider] || cfg.model?.id;
   const provider = makeProvider(model);
   const system =
     'You compress engineering conversations. Produce a dense factual summary: ' +

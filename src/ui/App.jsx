@@ -9,6 +9,7 @@ import { KeyPane } from './KeyPane.jsx';
 import { EnvPane } from './EnvPane.jsx';
 import { ArtifactPane } from './ArtifactPane.jsx';
 import { TxPane } from './TxPane.jsx';
+import { BridgePane } from './BridgePane.jsx';
 import { ApprovalPane } from './ApprovalPane.jsx';
 import { ThroughputPane } from './ThroughputPane.jsx';
 import { PerfHud } from './PerfHud.jsx';
@@ -27,11 +28,18 @@ import {
 } from './theme.js';
 import { ThroughputTracker, renderSparkline } from './throughput.js';
 import { createDispatcher } from '../session/dispatch.js';
+import {
+  sendBridgeControl,
+  stepOutBudget,
+  stepThinkBudget,
+} from './budgets.js';
 
 /** Throttle for streaming deltas: repaint at ~30fps, never per token. */
 const FRAME_MS = 33;
 /** The spinner's meter ticks once a second: it is a progress signal, not a stopwatch. */
 const METER_MS = 1000;
+/** ThinkingBox only renders the tail; capping UI state prevents 100KB+ string churn at 30fps. */
+const THINKING_UI_TAIL_CHARS = 8192;
 
 let nextKey = 1;
 
@@ -52,6 +60,8 @@ export function App({ session, initialInput }) {
   const [stats, setStats] = useState({ turns: 0, ops: 0, cost: 0 });
   const [tick, setTick] = useState(0);
   const [exitArmed, setExitArmed] = useState(false);
+  const [budgetFlash, setBudgetFlash] = useState(null);
+  const budgetFlashTimerRef = useRef(null);
   // The clock's start, or null when nothing is running. Counters are read from refs at
   // render time rather than copied into state, so they keep step with the streaming
   // repaint instead of lagging a second behind it.
@@ -128,7 +138,9 @@ export function App({ session, initialInput }) {
   // --- wire the agent's events into the view ---
   useEffect(() => {
     const onThinking = (delta) => {
-      thinkRef.current += delta;
+      const next = thinkRef.current + delta;
+      thinkRef.current =
+        next.length > THINKING_UI_TAIL_CHARS * 2 ? next.slice(-THINKING_UI_TAIL_CHARS) : next;
       runRef.current.thought += delta.length;
       throughput.record('thinking', delta);
       flushThinking();
@@ -144,6 +156,10 @@ export function App({ session, initialInput }) {
     const onTurnStart = () => {
       setBusy(true);
       setStatus('thinking');
+      clearTimeout(frameRef.current);
+      frameRef.current = null;
+      liveRef.current = '';
+      setLive('');
       clearThinking();
       throughput.startTurn({
         turn: agent.stats.turns + 1,
@@ -331,8 +347,13 @@ export function App({ session, initialInput }) {
     };
     for (const [name, fn] of Object.entries(handlers)) agent.on(name, fn);
 
+    const offBridge = session.bridgeLink?.subscribe
+      ? session.bridgeLink.subscribe(() => setTick((t) => t + 1))
+      : null;
+
     return () => {
       for (const [name, fn] of Object.entries(handlers)) agent.off(name, fn);
+      if (offBridge) offBridge();
       clearTimeout(frameRef.current);
       clearTimeout(thinkFrameRef.current);
       clearInterval(meterTimerRef.current);
@@ -425,6 +446,81 @@ export function App({ session, initialInput }) {
 
   const submit = useCallback((raw) => dispatchRef.current(raw), []);
 
+  // Wire live Modal E2EE bridge control (`act_now` + `set_budgets`) onto `agent.onBridgeControl`
+  // so mid-`<think>` steers and `Ctrl+F` Act-Now splice seamlessly onto B300's KV prefix cache!
+  useEffect(() => {
+    agent.onBridgeControl = (payload) => sendBridgeControl(session, payload);
+    if (cfg.thinkBudget !== undefined || cfg.maxTokens !== undefined) {
+      sendBridgeControl(session, {
+        action: 'set_budgets',
+        thinkBudget: cfg.thinkBudget ?? null,
+        maxTokens: cfg.maxTokens,
+      });
+    }
+    return () => {
+      delete agent.onBridgeControl;
+      clearTimeout(budgetFlashTimerRef.current);
+    };
+  }, [agent, cfg.maxTokens, cfg.thinkBudget, session]);
+
+  // Enable SGR mouse wheel tracking (`\x1b[?1000h\x1b[?1006h`) while a turn is active so rolling
+  // the wheel adjusts `think` / `out` budgets on the fly, then release it when idle so normal
+  // terminal scrollback works naturally without holding Shift!
+  const wheelAlways = Boolean(process.env.DAVAI_WHEEL_ALWAYS && !/^(?:0|false|off)$/i.test(process.env.DAVAI_WHEEL_ALWAYS));
+  useEffect(() => {
+    if (!stdout?.isTTY || typeof stdout.write !== 'function') return undefined;
+    const enableMouse = !approval && !pane && (busy || wheelAlways);
+    if (!enableMouse) return undefined;
+    stdout.write('\x1b[?1000h\x1b[?1006h');
+    return () => {
+      stdout.write('\x1b[?1000l\x1b[?1006l');
+    };
+  }, [approval, busy, pane, stdout, wheelAlways]);
+
+  const handleBudgetStep = useCallback(
+    ({ target = 'think', dir = 'up' }) => {
+      const delta = dir === 'up' ? 1 : -1;
+      if (target === 'out') {
+        const modelCap = cfg.model?.maxOutput || 65536;
+        const nextOut = stepOutBudget(cfg.maxTokens, delta, modelCap);
+        cfg.maxTokens = nextOut;
+        sendBridgeControl(session, { action: 'set_budgets', maxTokens: nextOut });
+        setBudgetFlash('out');
+      } else {
+        const nextThink = stepThinkBudget(cfg.thinkBudget ?? null, delta);
+        cfg.thinkBudget = nextThink;
+        const bridgeRes = sendBridgeControl(session, {
+          action: 'set_budgets',
+          thinkBudget: nextThink,
+        });
+        // On cloud providers, if wheeling down below already-streamed `<think>` tokens, trigger `actNow`!
+        if (
+          !bridgeRes?.handledInStream &&
+          busyRef.current &&
+          agent.inThinkingPhase &&
+          typeof nextThink === 'number' &&
+          Math.ceil(runRef.current.thought / 3.8) >= Math.max(1, nextThink)
+        ) {
+          agent.actNow('');
+        }
+        setBudgetFlash('think');
+      }
+      clearTimeout(budgetFlashTimerRef.current);
+      budgetFlashTimerRef.current = setTimeout(() => setBudgetFlash(null), 900);
+      setTick((t) => t + 1);
+      session.bus?.publish('session-changed', null);
+    },
+    [agent, cfg, session],
+  );
+
+  const handleActNow = useCallback(() => {
+    if (!busyRef.current) return;
+    const res = agent.actNow('');
+    if (res.ok) {
+      setStatus('acting now');
+    }
+  }, [agent]);
+
   // Run an initial request passed on the command line.
   const ranInitial = useRef(false);
   useEffect(() => {
@@ -482,6 +578,9 @@ export function App({ session, initialInput }) {
         return setPane(pane === 'artifacts' ? null : 'artifacts');
       }
       if (key.ctrl && input === 't') return setPane(pane === 'tps' ? null : 'tps');
+      if (key.ctrl && input === 'b' && session.bridgeLink && !session._paneEditing && (pane || !session._composerHasText)) {
+        return setPane(pane === 'bridge' ? null : 'bridge');
+      }
     },
     { isActive: true },
   );
@@ -499,7 +598,15 @@ export function App({ session, initialInput }) {
 
       {!pane ? <PerfHud tracker={throughput} width={width} /> : null}
 
-      {thinking ? <ThinkingBox text={thinking} width={width} /> : null}
+      {thinking ? (
+        <ThinkingBox
+          text={thinking}
+          width={width}
+          thoughtChars={runRef.current.thought}
+          thinkBudget={cfg.thinkBudget}
+          maxTokens={cfg.maxTokens}
+        />
+      ) : null}
 
       {liveView ? (
         <Box flexDirection="column" paddingX={1}>
@@ -532,7 +639,15 @@ export function App({ session, initialInput }) {
                 })}{' '}
               </Text>
             ) : null}
-            <Text color={colors.dim}>(esc to cancel{busy ? ', type to steer, ctrl+t plot' : ''})</Text>
+            <Text color={colors.dim}>
+              (
+              {busy
+                ? thinking
+                  ? 'ctrl+f act now, type to steer, wheel think±, esc cancel'
+                  : 'type to steer (! interrupt), shift+wheel out±, esc cancel'
+                : 'esc to cancel'}
+              )
+            </Text>
           </Text>
         </Box>
       ) : null}
@@ -602,6 +717,15 @@ export function App({ session, initialInput }) {
           onSubmit={submit}
         />
       ) : null}
+      {pane === 'bridge' ? (
+        <BridgePane
+          bridgeLink={session.bridgeLink}
+          width={width}
+          rows={stdout?.rows || 30}
+          onClose={() => setPane(null)}
+          push={push}
+        />
+      ) : null}
       {pane === 'tps' ? (
         <ThroughputPane
           tracker={throughput}
@@ -612,15 +736,25 @@ export function App({ session, initialInput }) {
         />
       ) : null}
 
-      <Composer onSubmit={submit} session={session} busy={busy} active={!approval && !pane} />
+      <Composer
+        onSubmit={submit}
+        onBudgetStep={handleBudgetStep}
+        onActNow={handleActNow}
+        session={session}
+        busy={busy}
+        inThinking={Boolean(thinking)}
+        active={!approval && !pane}
+      />
 
       <StatusBar
         cfg={cfg}
         ledger={ledger}
         stats={stats}
         throughput={throughput}
+        bridgeLink={session.bridgeLink}
         width={width}
         exitArmed={exitArmed}
+        budgetFlash={budgetFlash}
         tick={tick}
       />
     </Box>

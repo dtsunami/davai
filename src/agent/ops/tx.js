@@ -542,12 +542,20 @@ export class StagedFS {
       readAll: () => paths.map((p) => ({ path: p, content: this.read(p) })),
       replace: (oldOrEdits, replacement, opts = {}) => {
         let count = 0;
-        for (const p of paths) count += this.replace(p, oldOrEdits, replacement, opts);
-        return { files: paths.length, occurrences: count };
+        const touched = [];
+        for (const p of paths) {
+          const n = this.replace(p, oldOrEdits, replacement, opts);
+          count += n;
+          if (n > 0) touched.push(p);
+        }
+        const out = { files: paths.length, occurrences: count };
+        Object.defineProperty(out, 'paths', { value: () => [...touched], enumerable: false });
+        return out;
       },
       replaceAll: (oldOrPattern, replacement, opts = {}) => {
         let filesChanged = 0;
         let occurrences = 0;
+        const touched = [];
         for (const p of paths) {
           const text = this.read(p);
           const matches = isRe(oldOrPattern)
@@ -558,8 +566,11 @@ export class StagedFS {
           if (!matches) continue;
           occurrences += this.replace(p, oldOrPattern, replacement, { ...opts, all: true });
           filesChanged++;
+          touched.push(p);
         }
-        return { files: filesChanged, occurrences };
+        const out = { files: filesChanged, occurrences };
+        Object.defineProperty(out, 'paths', { value: () => [...touched], enumerable: false });
+        return out;
       },
     });
 
@@ -609,6 +620,7 @@ export function evaluateTx(op, ctx) {
 
   const sandboxGlobals = {
     read: (p, lines) => staged.read(p, lines),
+    readLines: (p, lines) => staged.read(p, lines).split(/\r?\n/),
     exists: (p) => staged.exists(p),
     list: (p) => staged.list(p),
     glob: (pattern, root) => staged.glob(pattern, root),
@@ -668,7 +680,7 @@ export function evaluateTx(op, ctx) {
   try {
     rawReturn = script.runInContext(vmContext, { timeout });
   } catch (err) {
-    throw new Error(cleanVmError(err), { cause: err });
+    throw new Error(cleanVmError(err, body), { cause: err });
   }
 
   if (rawReturn && typeof rawReturn.then === 'function') {
@@ -680,17 +692,22 @@ export function evaluateTx(op, ctx) {
   return { staged, rawReturn, logs };
 }
 
-function cleanVmError(err) {
+function cleanVmError(err, code = '') {
   const msg = err?.message || String(err);
   const stack = String(err?.stack || '');
   const m = stack.match(/davai-tx\.js:(\d+)/);
   // Subtract the 2 wrapper lines (`'use strict';\n(function() {`) so line numbers match
   // the model's payload line-for-line.
-  if (m) {
-    const line = Math.max(1, Number(m[1]) - 2);
-    return `line ${line}: ${msg}`;
+  const line = m ? Math.max(1, Number(m[1]) - 2) : null;
+  const srcLine = line && code ? String(code).split(/\r?\n/)[line - 1] || '' : String(code || '');
+  const hint =
+    /\.(?:filter|map|forEach|find|some|every|reduce)\s+is not a function/.test(msg) && /\bread\s*\(/.test(srcLine || msg)
+      ? ' (hint: read(path) returns a single string — use read(path).split(/\\r?\\n/) or readLines(path) for an array of lines)'
+      : '';
+  if (line !== null) {
+    return `line ${line}: ${msg}${hint}`;
   }
-  return msg;
+  return `${msg}${hint}`;
 }
 
 /**

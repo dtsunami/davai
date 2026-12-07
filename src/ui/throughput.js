@@ -233,6 +233,7 @@ export class ThroughputTracker {
       startedAt: now,
       firstTokenAt: null,
       endedAt: null,
+      bucketOffset: 0,
       buckets: [],
       rawTokens: 0,
       actualTokens: null,
@@ -266,21 +267,43 @@ export class ThroughputTracker {
     t.rawTokens += tok;
 
     const idx = Math.max(0, Math.floor((now - t.startedAt) / this.bucketMs));
-    while (t.buckets.length <= idx && t.buckets.length < this.maxBuckets) {
-      t.buckets.push({
-        t: t.startedAt + t.buckets.length * this.bucketMs,
-        tok: 0,
-        thinkTok: 0,
-        textTok: 0,
-        chars: 0,
-      });
-    }
-    const b = t.buckets[Math.min(idx, t.buckets.length - 1)];
+    this.#advanceBucketsTo(t, idx);
+    const localIdx = Math.max(0, Math.min(idx - (t.bucketOffset || 0), t.buckets.length - 1));
+    const b = t.buckets[localIdx];
     if (b) {
       b.tok += tok;
       if (kind === 'thinking') b.thinkTok += tok;
       else b.textTok += tok;
       b.chars += delta.length;
+    }
+  }
+
+  /**
+   * Slide `t.buckets` forward up to `idx` so turns exceeding `maxBuckets` (10 min) never
+   * pile minutes of tokens into the final bucket (`3884 tok/s` spike!).
+   */
+  #advanceBucketsTo(t, idx) {
+    let curEnd = (t.bucketOffset || 0) + t.buckets.length;
+    if (idx < curEnd) return;
+    const gap = idx - curEnd + 1;
+    if (gap > this.maxBuckets) {
+      t.buckets.length = 0;
+      t.bucketOffset = idx - this.maxBuckets + 1;
+      curEnd = t.bucketOffset;
+    }
+    while (curEnd <= idx) {
+      if (t.buckets.length >= this.maxBuckets) {
+        t.buckets.shift();
+        t.bucketOffset = (t.bucketOffset || 0) + 1;
+      }
+      t.buckets.push({
+        t: t.startedAt + curEnd * this.bucketMs,
+        tok: 0,
+        thinkTok: 0,
+        textTok: 0,
+        chars: 0,
+      });
+      curEnd++;
     }
   }
 
@@ -292,15 +315,7 @@ export class ThroughputTracker {
     const t = this.active;
     if (!t || t.endedAt || t.firstTokenAt == null) return;
     const idx = Math.max(0, Math.floor((now - t.startedAt) / this.bucketMs));
-    while (t.buckets.length <= idx && t.buckets.length < this.maxBuckets) {
-      t.buckets.push({
-        t: t.startedAt + t.buckets.length * this.bucketMs,
-        tok: 0,
-        thinkTok: 0,
-        textTok: 0,
-        chars: 0,
-      });
-    }
+    this.#advanceBucketsTo(t, idx);
   }
 
   /**
@@ -515,10 +530,11 @@ export class ThroughputTracker {
     const avgTps = totalTokens > 0 ? totalTokens / (streamMs / 1000) : 0;
 
     // Exclude the pre-TTFT waiting buckets when computing peak/low streaming rates.
-    const firstIdx =
+    const rawFirstIdx =
       t.firstTokenAt != null
         ? Math.max(0, Math.floor((t.firstTokenAt - t.startedAt) / this.bucketMs))
         : 0;
+    const firstIdx = Math.max(0, rawFirstIdx - (t.bucketOffset || 0));
     const activeRates = rates.slice(firstIdx).map((r) => r.tps);
     const peakTps = activeRates.length ? Math.max(...activeRates) : 0;
     // Skip the very first and last partial buckets for the trough calculation if we have >2 buckets.

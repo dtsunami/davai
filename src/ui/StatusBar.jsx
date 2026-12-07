@@ -3,8 +3,11 @@ import { Box, Text } from 'ink';
 import path from 'node:path';
 import { colors, glyphs, bar, usageColor, formatCost, formatTokens } from './theme.js';
 import { renderSparkline } from './throughput.js';
+import { formatThinkBudget } from './budgets.js';
 
-export function StatusBar({ cfg, ledger, stats, throughput, width, exitArmed }) {
+export function StatusBar({ cfg, ledger, stats, throughput, bridgeLink, width, exitArmed, budgetFlash }) {
+  const bridgeSt = bridgeLink?.status ? bridgeLink.status() : null;
+  const bridgeHw = bridgeLink?.lastHw || null;
   const tokens = ledger.tokens;
   const pct = Math.min(100, (tokens / ledger.limit) * 100);
   const dir = path.basename(cfg.cwd) || cfg.cwd;
@@ -22,6 +25,17 @@ export function StatusBar({ cfg, ledger, stats, throughput, width, exitArmed }) 
           `width`, Yoga flex-shrank each sibling <Text> into 1-6 char vertical columns. */}
       <Text wrap="truncate-end">
         <Text color={colors.dim}>{dir}</Text>
+        {bridgeSt ? (
+          <>
+            <Text color={colors.dim}> {glyphs.bullet} </Text>
+            <Text color={bridgeSt.state === 'ready' ? colors.ok : colors.warn}>
+              {(bridgeSt.gpu || 'modal').toLowerCase()}
+            </Text>
+            {!compact && bridgeHw && bridgeHw.kvUsagePct != null ? (
+              <Text color={colors.dim}> kv:{Math.round(bridgeHw.kvUsagePct)}%</Text>
+            ) : null}
+          </>
+        ) : null}
         {cfg.codeMode ? (
           <>
             <Text color={colors.dim}> {glyphs.bullet} </Text>
@@ -37,6 +51,28 @@ export function StatusBar({ cfg, ledger, stats, throughput, width, exitArmed }) 
         <Text color={colors.dim}> {glyphs.bullet} </Text>
         <Text color={colors.accent}>{cfg.model.id}</Text>
         {cfg.model.effort ? <Text color={colors.dim}>/{cfg.effort}</Text> : null}
+        {!compact || budgetFlash || cfg.thinkBudget !== null ? (
+          <>
+            <Text color={colors.dim}> {glyphs.bullet} </Text>
+            <Text
+              color={
+                budgetFlash === 'think'
+                  ? colors.accent
+                  : cfg.thinkBudget === 0
+                    ? colors.warn
+                    : colors.dim
+              }
+            >
+              think:{formatThinkBudget(cfg.thinkBudget)}
+            </Text>
+            {cfg.maxTokens ? (
+              <Text color={budgetFlash === 'out' ? colors.accent : colors.dim}>
+                {' '}
+                out:{formatTokens(cfg.maxTokens)}
+              </Text>
+            ) : null}
+          </>
+        ) : null}
         <Text color={colors.dim}> {glyphs.bullet} </Text>
         <Text color={usageColor(pct)}>
           {bar(tokens / ledger.limit, compact ? 6 : 10)} {pct.toFixed(0)}%
