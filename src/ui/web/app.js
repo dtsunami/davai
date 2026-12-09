@@ -2662,7 +2662,7 @@ function bind() {
       if (state.busy) api('/api/cancel', {}).catch(() => {});
       return;
     }
-    if (e.ctrlKey && e.key === 'f' && state.busy && !$('thinking').hidden) {
+    if (((e.ctrlKey && (e.key === 'o' || e.key === 'f')) || (e.altKey && e.key.toLowerCase() === 'a')) && state.busy && !$('thinking').hidden) {
       e.preventDefault();
       api('/api/act', {}).catch(() => {});
       return;

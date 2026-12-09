@@ -493,9 +493,11 @@ export function App({ session, initialInput }) {
           action: 'set_budgets',
           thinkBudget: nextThink,
         });
-        // On cloud providers, if wheeling down below already-streamed `<think>` tokens, trigger `actNow`!
+        // On cloud providers (where no Baffle KV bridge handles `set_budgets` in-stream), trigger `actNow`!
         if (
+          !session.bridgeLink &&
           !bridgeRes?.handledInStream &&
+          !bridgeRes?.asyncHttp &&
           busyRef.current &&
           agent.inThinkingPhase &&
           typeof nextThink === 'number' &&

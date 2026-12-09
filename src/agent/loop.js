@@ -244,7 +244,7 @@ export class Agent extends EventEmitter {
     const cleanSteer = String(steerText || '').trim();
     if (this.inThinkingPhase && typeof this.onBridgeControl === 'function') {
       const bridgeRes = this.onBridgeControl({ action: 'act_now', steerNote: cleanSteer });
-      if (bridgeRes?.handledInStream) {
+      if (bridgeRes?.handledInStream || bridgeRes?.asyncHttp) {
         if (cleanSteer) {
           this.log.event('steer', { text: cleanSteer, inStream: true });
         }
@@ -1328,10 +1328,11 @@ export class Agent extends EventEmitter {
               this.log.stream?.write('thinking', ev.delta);
               this.emit('thinking', ev.delta);
               if (
-                this.cfg?.thinkBudget > 0 &&
+                typeof this.cfg?.thinkBudget === 'number' &&
+                this.cfg.thinkBudget >= 0 &&
                 !text.length &&
                 !this.preemptReason &&
-                Math.ceil(thinking.length / 3.8) >= this.cfg.thinkBudget
+                Math.ceil(thinking.length / 3.8) >= Math.max(1, this.cfg.thinkBudget)
               ) {
                 this.actNow('');
               }

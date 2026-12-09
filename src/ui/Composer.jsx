@@ -7,7 +7,7 @@ import { useLineEditor } from './editor.js';
 
 /** Control keys owned by App.jsx or Composer mode-switching rather than readline. */
 const COMPOSER_RESERVED_CTRL_IDLE = new Set(['g', 't', 's', 'x', 'c']);
-const COMPOSER_RESERVED_CTRL_BUSY = new Set(['g', 't', 's', 'x', 'c', 'f']);
+const COMPOSER_RESERVED_CTRL_BUSY = new Set(['g', 't', 's', 'x', 'c', 'f', 'o']);
 
 /**
  * Input composer: shell-grade cursor movement, multiline editing, history + ctrl+r
@@ -57,7 +57,7 @@ export function Composer({ onSubmit, onBudgetStep, onActNow, session, busy, inTh
       } else if (effect.type === 'ctrl' && effect.key === 'x') {
         setShellMode(false);
         setTxMode((x) => !x);
-      } else if (effect.type === 'ctrl' && effect.key === 'f') {
+      } else if (effect.type === 'ctrl' && (effect.key === 'f' || effect.key === 'o')) {
         if (busy) onActNow?.();
       } else if (effect.type === 'actNow') {
         if (busy) onActNow?.();

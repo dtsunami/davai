@@ -1292,11 +1292,25 @@ describe('tx Code Mode TUI rendering regressions (blenderbot session 2531b2cee2)
     await flush();
     expect(session._composerHasText).toBe(false);
 
-    // Raw Ctrl+F (`\x06`) while busy triggers `actNow` -> `bridgeLink.control({ action: 'act_now' })`!
-    stdin.write('\x06');
+    // VS Code-safe Ctrl+O (`\x0f`), Alt+A (`\x1ba`), and Ctrl+F (`\x06`) all trigger `actNow` while busy!
+    stdin.write('\x0f');
     await flush();
     expect(actNowCalls).toBe(1);
+    stdin.write('\x1ba');
+    await flush();
+    expect(actNowCalls).toBe(2);
+    stdin.write('\x06');
+    await flush();
+    expect(actNowCalls).toBe(3);
     expect(bridgeControls.some((c) => c.action === 'act_now')).toBe(true);
+
+    // Rapid mouse-wheel burst all the way down to `0` (`off`) on a Baffle bridge NEVER calls `agent.actNow`
+    // directly from `App.jsx` (the bridge handles `set_budgets` in-stream without killing Pass 2)!
+    const actBeforeWheelToZero = actNowCalls;
+    for (let k = 0; k < 7; k++) stdin.write('\x1b[<65;40;10M');
+    await flush();
+    expect(session.cfg.thinkBudget).toBe(0);
+    expect(actNowCalls).toBe(actBeforeWheelToZero);
 
     // Opening ContextPane (`Ctrl+G` = `\x07`) while busy releases SGR mouse mode so panes scroll normally
     const framesBeforePane = stdout.frames.length;

@@ -23,7 +23,7 @@ const HELP = `Commands
   /tx [on|off|code]   toggle LLM Code Mode, open the tx REPL pane, or run/inspect tx
   /think [off|2k|auto] set or inspect thinking token budget (also mouse wheel / alt+↑↓)
   /budget [thk] [out] set thinking & max output budgets live (shift+wheel adjusts out)
-  /act [steer note]   stop thinking & act immediately on KV cache (also ctrl+f / middle-click)
+  /act [steer note]   stop thinking & act immediately on KV cache (also ctrl+o / alt+a / middle-click)
   /model [id|query]   model and settings pane (--save to remember it for next time)
   /bridge             embedded Baffle E2EE Modal GPU telemetry & worker logs (also ctrl+b)
   /tps                token/s and time-to-first-token, per turn and per model (also ctrl+t)
@@ -55,7 +55,7 @@ Keys
   ctrl+w, alt+d       kill word backward / forward (ctrl+k / ctrl+u kill line, ctrl+y yank)
   ctrl+r              reverse incremental history search
   tab / shift+tab     complete & cycle commands, subcommands, scripts, and paths
-  ctrl+f, wheel       act now (cut <think>) / step thinking & output budgets (alt+↑/↓)
+  ctrl+o, alt+a       act now (cut <think>, works in VS Code) · wheel / alt+↑↓ step budgets
   ctrl+s / ctrl+x     toggle shell mode / Code Mode tx REPL
   ctrl+t / ctrl+g     throughput pane / context pane
   shift+enter         newline instead of submit

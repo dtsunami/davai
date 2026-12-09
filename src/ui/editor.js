@@ -275,6 +275,8 @@ export function tokenizeRawInput(raw, pasteState) {
             events.push({ type: 'escape' });
           } else if (code === 127 || code === 8) {
             events.push({ type: hasWordMod ? 'deleteWordBack' : 'backspace' });
+          } else if (hasAlt && (code === 97 || code === 65)) {
+            events.push({ type: 'actNow', via: 'key' });
           } else if (hasCtrl && code >= 97 && code <= 122) {
             events.push({ type: 'ctrl', key: String.fromCharCode(code) });
           } else if (code >= 32 && mod <= 2) {
@@ -334,6 +336,11 @@ export function tokenizeRawInput(raw, pasteState) {
         }
         if (next === 'd' || next === 'D') {
           events.push({ type: 'deleteWordForward' });
+          i += 2;
+          continue;
+        }
+        if (next === 'a' || next === 'A') {
+          events.push({ type: 'actNow', via: 'key' });
           i += 2;
           continue;
         }
@@ -825,6 +832,10 @@ export function applyEditorEvent(state, ev, opts = {}) {
       return { state, effect: { type: 'budgetStep', target: ev.target, dir: ev.dir, via: 'key' } };
     }
 
+    case 'actNow': {
+      return { state, effect: { type: 'actNow', via: ev.via || 'key' } };
+    }
+
     case 'middleClick': {
       return { state, effect: { type: 'actNow', via: 'mouse' } };
     }
@@ -955,6 +966,7 @@ function inkKeyToEvent(input, key) {
     return { type: key.meta || key.ctrl ? 'deleteWordBack' : 'backspace' };
   }
   if (key.ctrl && input) return { type: 'ctrl', key: input.toLowerCase() };
+  if (key.meta && (input === 'a' || input === 'A')) return { type: 'actNow', via: 'key' };
   if (key.meta && input === 'b') return { type: 'wordLeft' };
   if (key.meta && input === 'f') return { type: 'wordRight' };
   if (key.meta && input === 'd') return { type: 'deleteWordForward' };
