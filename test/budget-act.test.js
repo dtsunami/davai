@@ -199,6 +199,148 @@ describe('Agent actNow, mid-<think> preemptive steers, and thinkBudget auto-cuto
     await runTask;
     expect(doneProse).toContain('Pivoted on KV cache immediately.');
   });
+
+  it('preempts immediately during silent server-side deliberation (before first delta) and on non-Baffle loopback 404s', async () => {
+    const { sendBridgeControl } = await import('../src/ui/budgets.js');
+    const model = resolveModel('grok', 'grok-4');
+    const ledger = new Ledger({ limit: model.context, compactAt: 0.75 });
+    ledger.setSystem('sys');
+
+    // Stand up a dummy loopback HTTP server returning 404 on /v1/control (like Ollama/vLLM)
+    const http = await import('node:http');
+    const dummySrv = http.createServer((_req, res) => {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end('{"error":"not found"}');
+    });
+    await new Promise((r) => dummySrv.listen(0, '127.0.0.1', r));
+    const port = dummySrv.address().port;
+
+    try {
+      let notifyInFlight;
+      const inFlight = new Promise((r) => {
+        notifyInFlight = r;
+      });
+      let calls = 0;
+      const provider = {
+        async *send({ signal }) {
+          calls++;
+          if (calls === 1) {
+            // Silent server-side thinking: 0 thinking deltas yielded before operator presses Act Now / steers!
+            notifyInFlight();
+            await new Promise((_, reject) => {
+              signal.addEventListener(
+                'abort',
+                () => {
+                  const e = new Error('cancelled');
+                  e.cancelled = true;
+                  reject(e);
+                },
+                { once: true },
+              );
+            });
+          } else {
+            yield { t: 'text', delta: 'Answered after silent-thinking preemption.' };
+            yield { t: 'usage', in: 50, out: 10, cacheRead: 0, cacheWrite: 0 };
+            yield { t: 'stop', reason: 'end_turn' };
+          }
+        },
+      };
+
+      const cfg = {
+        ...deps.cfg,
+        provider: 'grok',
+        model,
+        baseURL: `http://127.0.0.1:${port}/v1`,
+        keys: { grok: 'xai-test' },
+      };
+      const agent = new Agent({
+        ...deps,
+        provider,
+        makeProvider: () => provider,
+        ledger,
+        cfg,
+      });
+      const sessionObj = { cfg, agent };
+      agent.onBridgeControl = (payload) => sendBridgeControl(sessionObj, payload);
+
+      let doneProse = '';
+      agent.on('done', (d) => {
+        doneProse = d.prose;
+      });
+
+      const runTask = agent.run('solve hard problem');
+      await inFlight;
+
+      // Steer before ANY delta arrived while pointing at a non-Baffle localhost endpoint:
+      // /v1/control returns 404, verifyPromise falls back to aborting streamController,
+      // and the steer lands on turn 2 without hanging!
+      expect(agent.inThinkingPhase).toBe(true);
+      expect(agent.steer('just give the short summary')).toBe(true);
+
+      await runTask;
+      expect(calls).toBe(2);
+      expect(doneProse).toBe('Answered after silent-thinking preemption.');
+      expect(sessionObj._controlEndpointUnsupported).toBe(`http://127.0.0.1:${port}/v1`);
+    } finally {
+      await new Promise((r) => dummySrv.close(r));
+    }
+  });
+
+  it('supports agent.nudge() both during deliberation (preempting) and during visible streaming (queued)', async () => {
+    const model = resolveModel('anthropic', 'claude-opus-5');
+    const ledger = new Ledger({ limit: model.context, compactAt: 0.75 });
+    ledger.setSystem('sys');
+
+    let notifyStreaming;
+    const streamingStarted = new Promise((r) => {
+      notifyStreaming = r;
+    });
+    let releaseTurn1;
+    const turn1Gate = new Promise((r) => {
+      releaseTurn1 = r;
+    });
+
+    let calls = 0;
+    const provider = {
+      async *send() {
+        calls++;
+        if (calls === 1) {
+          yield { t: 'text', delta: 'Checked the files.' };
+          notifyStreaming();
+          await turn1Gate;
+          yield { t: 'usage', in: 40, out: 8, cacheRead: 0, cacheWrite: 0 };
+          yield { t: 'stop', reason: 'end_turn' };
+        } else {
+          yield { t: 'text', delta: 'Applied the nudged follow-up.' };
+          yield { t: 'usage', in: 60, out: 8, cacheRead: 0, cacheWrite: 0 };
+          yield { t: 'stop', reason: 'end_turn' };
+        }
+      },
+    };
+
+    const agent = new Agent({
+      ...deps,
+      provider,
+      makeProvider: () => provider,
+      ledger,
+      cfg: { ...deps.cfg, provider: 'anthropic', model },
+    });
+
+    let doneProse = '';
+    agent.on('done', (d) => {
+      doneProse = d.prose;
+    });
+
+    const runTask = agent.run('inspect');
+    await streamingStarted;
+    const nudgeRes = agent.nudge('now run the tests too');
+    expect(nudgeRes).toEqual({ ok: true, mode: 'queued-step', nudged: true });
+    releaseTurn1();
+
+    await runTask;
+    expect(calls).toBe(2);
+    expect(doneProse).toBe('Applied the nudged follow-up.');
+  });
 });
 
 describe('provider liveCfg maxTokens & skipThink propagation', () => {
@@ -378,6 +520,30 @@ describe('web sidecar /api/budget and /api/act routes', () => {
     }).then((r) => r.json());
     expect(actRes).toEqual({ ok: true, mode: 'in-stream-kv' });
     expect(actCalls).toEqual(['emit ops now']);
+
+    // Effort & thinking visibility updates via /api/budget
+    const effRes = await fetch(`${origin}/api/budget`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ effort: 'medium', thinkingVisible: false }),
+    }).then((r) => r.json());
+    expect(effRes).toMatchObject({ ok: true, effort: 'medium', thinkingVisible: false });
+    expect(session.cfg.effort).toBe('medium');
+    expect(session.cfg.thinkingVisible).toBe(false);
+
+    // /api/nudge routes to agent.nudge when busy
+    const nudgeCalls = [];
+    agent.nudge = (note, opts) => {
+      nudgeCalls.push({ note, opts });
+      return { ok: true, mode: 'in-stream-kv', nudged: true };
+    };
+    const nudgeRes = await fetch(`${origin}/api/nudge`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ note: 'emit da_ops now', preempt: true }),
+    }).then((r) => r.json());
+    expect(nudgeRes).toMatchObject({ ok: true, mode: 'in-stream-kv', nudged: true });
+    expect(nudgeCalls).toEqual([{ note: 'emit da_ops now', opts: { preempt: true } }]);
 
     bus.detach();
   });

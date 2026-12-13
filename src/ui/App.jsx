@@ -493,17 +493,26 @@ export function App({ session, initialInput }) {
           action: 'set_budgets',
           thinkBudget: nextThink,
         });
-        // On cloud providers (where no Baffle KV bridge handles `set_budgets` in-stream), trigger `actNow`!
-        if (
-          !session.bridgeLink &&
-          !bridgeRes?.handledInStream &&
-          !bridgeRes?.asyncHttp &&
-          busyRef.current &&
-          agent.inThinkingPhase &&
-          typeof nextThink === 'number' &&
-          Math.ceil(runRef.current.thought / 3.8) >= Math.max(1, nextThink)
-        ) {
-          agent.actNow('');
+        // On cloud or non-Baffle local providers, cut `<think>` via `actNow` once the cap is reached.
+        if (!session.bridgeLink && !bridgeRes?.handledInStream) {
+          const maybeCut = () => {
+            const estToks = Math.ceil(runRef.current.thought / 3.8);
+            if (
+              busyRef.current &&
+              agent.inThinkingPhase &&
+              typeof cfg.thinkBudget === 'number' &&
+              (cfg.thinkBudget === 0 || estToks >= cfg.thinkBudget)
+            ) {
+              agent.actNow('');
+            }
+          };
+          if (bridgeRes?.verifyPromise) {
+            bridgeRes.verifyPromise.then((r) => {
+              if (!r?.handledInStream) maybeCut();
+            });
+          } else if (!bridgeRes?.asyncHttp) {
+            maybeCut();
+          }
         }
         setBudgetFlash('think');
       }
@@ -644,8 +653,8 @@ export function App({ session, initialInput }) {
             <Text color={colors.dim}>
               (
               {busy
-                ? thinking
-                  ? 'ctrl+f act now, type to steer, wheel think±, esc cancel'
+                ? thinking || agent.inThinkingPhase
+                  ? 'ctrl+o act now, type to steer, wheel think±, esc cancel'
                   : 'type to steer (! interrupt), shift+wheel out±, esc cancel'
                 : 'esc to cancel'}
               )
@@ -744,7 +753,7 @@ export function App({ session, initialInput }) {
         onActNow={handleActNow}
         session={session}
         busy={busy}
-        inThinking={Boolean(thinking)}
+        inThinking={Boolean(thinking) || Boolean(busy && agent.inThinkingPhase)}
         active={!approval && !pane}
       />
 

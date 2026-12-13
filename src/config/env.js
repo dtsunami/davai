@@ -438,7 +438,11 @@ export function loadConfig(opts = {}) {
     maxTokens,
     thinkBudget: (() => {
       const rawTb = merged.DAVAI_THINK_BUDGET ?? merged.BAFFLE_THINK_BUDGET;
-      if (rawTb === undefined || String(rawTb).trim() === '' || /^(?:auto|max|inf)$/i.test(String(rawTb).trim())) {
+      if (
+        rawTb === undefined ||
+        String(rawTb).trim() === '' ||
+        /^(?:auto|max|inf|on|true|enable|enabled)$/i.test(String(rawTb).trim())
+      ) {
         return null;
       }
       if (/^(?:0|off|none|false)$/i.test(String(rawTb).trim())) return 0;
@@ -462,10 +466,12 @@ export function loadConfig(opts = {}) {
     agentsBudget,
     compactAt,
     maxCost,
-    // Gemini defaults to `thinkingVisible: true` when DAVAI_THINKING is unset, because
-    // omitting `includeThoughts: true` on Gemini 4 leaks raw reasoning into `part.text`.
-    // Explicitly setting `DAVAI_THINKING=false` with `provider=gemini` fails fast below
-    // via `assertValidProviderConfig` (and in `createGemini`).
+    // Default `thinkingVisible: true` across all providers when DAVAI_THINKING is unset so
+    // live reasoning streams, thinking budgets, and Act Now work out of the box everywhere
+    // (Anthropic `display: 'summarized'`, OpenAI Responses `summary: 'auto'`, Gemini
+    // `includeThoughts: true`, OpenRouter/Grok/custom `reasoning` + `<think>`). Explicitly
+    // setting `DAVAI_THINKING=false` hides reasoning on non-Gemini providers and fails fast
+    // on Gemini (which leaks raw `<ctrl94>` reasoning into `part.text` when disabled).
     ...(() => {
       const thinkingExplicitlyFalse =
         merged.DAVAI_THINKING !== undefined &&
@@ -473,8 +479,8 @@ export function loadConfig(opts = {}) {
         !bool(merged.DAVAI_THINKING, false);
       const thinkingVisible =
         merged.DAVAI_THINKING === undefined || String(merged.DAVAI_THINKING).trim() === ''
-          ? provider === 'gemini'
-          : bool(merged.DAVAI_THINKING, false);
+          ? true
+          : bool(merged.DAVAI_THINKING, true);
       if (provider === 'gemini' && !thinkingVisible) {
         throw new Error(
           'Gemini cannot run with DAVAI_THINKING=false: Gemini models leak raw reasoning ' +

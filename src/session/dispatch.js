@@ -202,7 +202,7 @@ export function createDispatcher({ session, view }) {
     }
   }
 
-  return async function submit(raw) {
+  return async function submit(raw, opts = {}) {
     const { agent } = session;
     const text = String(raw ?? '').trim();
     if (!text) return;
@@ -223,7 +223,10 @@ export function createDispatcher({ session, view }) {
       /^tx[\s\n]/.test(text);
     if (busyNow && !text.startsWith('/') && !isOperatorOp) {
       const { text: cleaned, segments } = collectAttachments(text);
-      if (agent.steer(cleaned, segments)) {
+      const steerCalled = opts?.preempt
+        ? agent.steer(cleaned, segments, { preempt: true })
+        : agent.steer(cleaned, segments);
+      if (steerCalled) {
         session.history?.add(text);
         push({ type: 'user', text: cleaned });
         return;

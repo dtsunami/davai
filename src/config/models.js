@@ -122,7 +122,7 @@ export const MODELS = [
     maxOutput: 64_000,
     vision: true,
     video: true,
-    effort: false,
+    effort: true,
     thinking: true,
     inputPrice: 0.3,
     outputPrice: 2.5,
@@ -301,8 +301,9 @@ export function resolveModel(provider, id) {
       provider === 'anthropic' ||
       provider === 'openai' ||
       provider === 'openrouter' ||
-      (provider === 'gemini' && /^gemini-(?:[3-9]|\d{2})/i.test(wanted)),
-    thinking: provider !== 'grok',
+      (provider === 'gemini' && /^gemini-(?:2\.5|[3-9]|\d{2})/i.test(wanted)) ||
+      (provider === 'grok' && /mini|reason|think/i.test(wanted)),
+    thinking: provider !== 'grok' || /mini|reason|think/i.test(wanted),
     inputPrice: null,
     outputPrice: null,
     unverified: true,

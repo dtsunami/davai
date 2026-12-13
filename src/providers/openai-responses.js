@@ -18,14 +18,15 @@
  *    own history every turn and never uses previous_response_id, so it opts out.
  */
 import OpenAI from 'openai';
-import { OPENAI_EFFORT, videoUnsupported, wrapError } from './base.js';
-import { iterateWithIdleTimeout } from './watchdog.js';
+import { capEffortByThinkBudget, OPENAI_EFFORT, videoUnsupported, wrapError } from './base.js';
+import { iterateWithIdleTimeout, raceWithAbort } from './watchdog.js';
 
 export function createOpenAIResponses({
   apiKey,
   model,
   maxTokens,
   effort,
+  hasEffortOverride = false,
   temperature,
   thinkingVisible,
   baseURL = undefined,
@@ -41,7 +42,10 @@ export function createOpenAIResponses({
 
     async *send({ system, messages, signal }) {
       const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
+      const effThinkingVisible = liveCfg?.thinkingVisible ?? thinkingVisible;
+      const rawEffort = hasEffortOverride ? effort : (liveCfg?.effort ?? effort);
       const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
+      const effEffort = skipThink ? 'low' : capEffortByThinkBudget(rawEffort, liveCfg?.thinkBudget);
       const params = {
         model,
         instructions: system,
@@ -51,34 +55,61 @@ export function createOpenAIResponses({
         store: false,
       };
       if (temperature != null) params.temperature = temperature;
-      if (effort) {
+      if (effEffort) {
         params.reasoning = {
-          effort: skipThink ? 'low' : OPENAI_EFFORT[effort] || 'medium',
+          effort: skipThink ? 'low' : OPENAI_EFFORT[effEffort] || 'medium',
           // Without this the model still reasons and still bills reasoning tokens; it
           // just never tells you what it was weighing.
-          ...(thinkingVisible && !skipThink ? { summary: 'auto' } : {}),
+          ...(effThinkingVisible && !skipThink ? { summary: 'auto' } : {}),
         };
       }
 
       let stream;
       try {
-        stream = await client.responses.create(params, { signal });
+        stream = await raceWithAbort(client.responses.create(params, { signal }), signal);
       } catch (err) {
-        // Non-reasoning models reject the reasoning block outright. Same shape as the
-        // Chat adapter's retry: drop the hint rather than fail the turn.
-        if (err?.status === 400 && params.reasoning) {
-          delete params.reasoning;
-          try {
-            stream = await client.responses.create(params, { signal });
-          } catch (retryErr) {
-            throw wrapError(retryErr, name);
+        if (err?.status === 400 && !signal?.aborted && params.reasoning) {
+          const msg = `${err?.message || ''} ${err?.error?.message || ''}`;
+          // Unverified OpenAI orgs reject `reasoning.summary` while still supporting
+          // `reasoning.effort`: strip `summary` first so effort control survives.
+          if (params.reasoning.summary && /summary|verif|organi[sz]ation/i.test(msg)) {
+            params.reasoning = { effort: params.reasoning.effort };
+            try {
+              stream = await raceWithAbort(client.responses.create(params, { signal }), signal);
+            } catch (summaryRetryErr) {
+              if (summaryRetryErr?.status === 400 && !signal?.aborted) {
+                delete params.reasoning;
+                try {
+                  stream = await raceWithAbort(
+                    client.responses.create(params, { signal }),
+                    signal,
+                  );
+                } catch (finalErr) {
+                  throw wrapError(finalErr, name, { signal });
+                }
+              } else {
+                throw wrapError(summaryRetryErr, name, { signal });
+              }
+            }
+          } else {
+            // Non-reasoning models reject the reasoning block outright.
+            delete params.reasoning;
+            try {
+              stream = await raceWithAbort(client.responses.create(params, { signal }), signal);
+            } catch (retryErr) {
+              throw wrapError(retryErr, name, { signal });
+            }
           }
         } else {
-          throw wrapError(err, name);
+          throw wrapError(err, name, { signal });
         }
       }
 
-      yield* translateStream(stream, name, { signal, streamTimeout });
+      yield* translateStream(stream, name, {
+        signal,
+        streamTimeout,
+        thinkingVisible: effThinkingVisible,
+      });
     },
 
     async countTokens() {
@@ -96,7 +127,11 @@ export function createOpenAIResponses({
  * @param {AsyncIterable<object>|Iterable<object>} stream
  * @param {string} name provider name for error messages
  */
-export async function* translateStream(stream, name = 'openai', { signal, streamTimeout } = {}) {
+export async function* translateStream(
+  stream,
+  name = 'openai',
+  { signal, streamTimeout, thinkingVisible = true } = {},
+) {
   let usage = null;
   let stop = null;
   let refusal = '';
@@ -115,15 +150,25 @@ export async function* translateStream(stream, name = 'openai', { signal, stream
         continue;
       }
 
-      // reasoning_summary_text is the documented name; reasoning_summary is accepted
-      // too, because the event names moved during the API's preview.
-      if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_summary.delta') {
-        if (event.delta) yield { t: 'thinking', delta: event.delta };
+      // reasoning_summary_text is the documented name; reasoning_summary and
+      // reasoning_text (full CoT on open-weight / compatible Responses endpoints) are
+      // accepted too.
+      if (
+        type === 'response.reasoning_summary_text.delta' ||
+        type === 'response.reasoning_summary.delta' ||
+        type === 'response.reasoning_text.delta' ||
+        type === 'response.reasoning.delta'
+      ) {
+        if (event.delta && thinkingVisible !== false) yield { t: 'thinking', delta: event.delta };
         continue;
       }
 
       // A summary can arrive in several parts; keep them from running together.
-      if (type === 'response.reasoning_summary_part.added' && event.summary_index > 0) {
+      if (
+        type === 'response.reasoning_summary_part.added' &&
+        event.summary_index > 0 &&
+        thinkingVisible !== false
+      ) {
         yield { t: 'thinking', delta: '\n\n' };
         continue;
       }
@@ -144,15 +189,17 @@ export async function* translateStream(stream, name = 'openai', { signal, stream
 
       if (type === 'response.failed') {
         const message = event.response?.error?.message || 'the response failed';
-        throw wrapError({ message, status: event.response?.error?.status }, name);
+        throw wrapError({ message, status: event.response?.error?.status }, name, { signal });
       }
 
       if (type === 'error') {
-        throw wrapError({ message: event.message || 'stream error', status: event.code }, name);
+        throw wrapError({ message: event.message || 'stream error', status: event.code }, name, {
+          signal,
+        });
       }
     }
   } catch (err) {
-    throw wrapError(err, name);
+    throw wrapError(err, name, { signal });
   }
 
   if (usage) {

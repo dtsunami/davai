@@ -288,12 +288,29 @@ describe('Gemini thinking invariant', () => {
     expect(cfg.thinkingVisible).toBe(true);
   });
 
-  it('defaults thinkingVisible to false on non-gemini providers when DAVAI_THINKING is unset', () => {
-    const cfg = loadConfig({
+  it('defaults thinkingVisible to true across providers when DAVAI_THINKING is unset, and honours DAVAI_THINKING=false on non-gemini', () => {
+    for (const [prov, mod] of [
+      ['anthropic', 'claude-opus-5-5'],
+      ['openai', 'gpt-5.1'],
+      ['openrouter', 'anthropic/claude-sonnet-4.5'],
+      ['grok', 'grok-4'],
+    ]) {
+      const cfg = loadConfig({
+        cwd: base,
+        overrides: { DAVAI_PROVIDER: prov, DAVAI_MODEL: mod },
+      });
+      expect(cfg.thinkingVisible, prov).toBe(true);
+    }
+
+    const hidden = loadConfig({
       cwd: base,
-      overrides: { DAVAI_PROVIDER: 'anthropic', DAVAI_MODEL: 'claude-opus-5-5' },
+      overrides: {
+        DAVAI_PROVIDER: 'anthropic',
+        DAVAI_MODEL: 'claude-opus-5-5',
+        DAVAI_THINKING: 'false',
+      },
     });
-    expect(cfg.thinkingVisible).toBe(false);
+    expect(hidden.thinkingVisible).toBe(false);
   });
 
   it('errors out immediately when DAVAI_THINKING=false and provider is gemini', () => {

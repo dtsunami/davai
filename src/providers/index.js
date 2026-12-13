@@ -169,6 +169,7 @@ export function createProvider(cfg, override = {}) {
     maxTokens: cfg.maxTokens,
     // Overridable so the harness can re-ask a reasoning-blown turn at lower effort.
     effort: override.effort || cfg.effort,
+    hasEffortOverride: Boolean(override.effort),
     temperature: cfg.temperature,
     thinkingVisible: cfg.thinkingVisible,
     baseURL: cfg.baseURL,

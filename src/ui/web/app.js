@@ -23,6 +23,11 @@ const state = {
   seq: 0,
   es: null,
   busy: false,
+  phase: 'idle', // 'idle' | 'thinking' | 'streaming' | 'ops' | 'compacting'
+  turnStartedAt: 0,
+  follow: true,
+  followLockedOff: false,
+  thinkExpanded: false,
   pendingApproval: null,
   history: [],
   histIdx: -1,
@@ -69,6 +74,16 @@ function connect() {
     if (d.gap) pushEntry({ type: 'warning', message: 'reconnected with a gap — some output was missed' });
     if (d.state) {
       state.busy = d.state.busy;
+      if (d.state.busy) {
+        state.turnStartedAt = state.turnStartedAt || Date.now();
+        state.phase = d.state.live
+          ? 'streaming'
+          : d.state.status && d.state.status.startsWith('running ')
+            ? 'ops'
+            : 'thinking';
+      } else {
+        state.phase = 'idle';
+      }
       setStatus(d.state.status);
       setBusy(d.state.busy);
       // live/thinking are not seeded from the snapshot: everything after `seq` is
@@ -173,20 +188,28 @@ function handle(type, d) {
       break;
     case 'turn-start':
       live = ''; thinking = '';
+      state.phase = 'thinking';
+      state.turnStartedAt = Date.now();
       setLive(''); setThinking(''); setBusy(true); setStatus('thinking');
       // stats.turns is only re-read when a run finishes, so it is stale between the
       // steps of one run. Take whichever is further along.
       state.turnNo = Math.max(state.turnNo + 1, (state.session?.stats?.turns || 0) + 1);
       pushEntry({ type: 'turn-sep', n: state.turnNo });
       startLiveMeter();
+      renderLiveControlBar();
       break;
     case 'thinking':
+      state.phase = 'thinking';
       thinking += d; setThinking(thinking); meterChars(d.length);
       break;
     case 'text':
       // The answer has started, so the working notes have served their purpose — but
       // they are worth keeping, folded, in a timeline you can scroll.
       commitThinking();
+      if (state.phase !== 'streaming') {
+        state.phase = 'streaming';
+        syncComposerState();
+      }
       live += d; setLive(live); meterChars(d.length);
       break;
     case 'turn-end':
@@ -196,20 +219,27 @@ function handle(type, d) {
       // live region on this frame rather than the next avoids the turn's last tokens
       // flickering below their own finished copy.
       setLive(''); setStatus(null); flushPaint();
+      renderLiveControlBar();
       break;
     case 'ops-parsed':
+      state.phase = 'ops';
       setStatus(`running ${d.length} op${d.length > 1 ? 's' : ''}`);
+      syncComposerState();
+      renderLiveControlBar();
       break;
     case 'ops-result':
       setStatus(null);
+      renderLiveControlBar();
       if (currentTab === 'tx') loadTx();
       break;
     case 'done':
     case 'cancelled':
       commitThinking();
       live = '';
+      state.phase = 'idle';
       setLive(''); setBusy(false); setStatus(null); flushPaint();
       stopLiveMeter();
+      renderLiveControlBar();
       refreshSession();
       refreshPerf();
       if (currentTab === 'tx') loadTx();
@@ -217,8 +247,10 @@ function handle(type, d) {
     case 'error':
       commitThinking();
       live = '';
+      state.phase = 'idle';
       setLive(''); setBusy(false); setStatus(null); flushPaint();
       stopLiveMeter();
+      renderLiveControlBar();
       break;
     case 'steer-queued':
       state.queuedSteers = d.queued || 0;
@@ -305,18 +337,85 @@ const FILTERS = ['msg', 'think', 'ops', 'note', 'err'];
 const transcript = () => $('transcript');
 const scroller = () => $('scroll');
 
+let programmaticScrollAt = 0;
+let thinkingScrollPaused = false;
+
+function scrollChatToBottom() {
+  const box = scroller();
+  if (!box) return;
+  programmaticScrollAt = Date.now();
+  box.scrollTop = box.scrollHeight;
+}
+
+function updateFollowUi() {
+  const btn = $('follow-btn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(Boolean(state.follow)));
+    btn.classList.toggle('live-follow', Boolean(state.follow && state.busy));
+    btn.textContent = state.follow
+      ? state.busy
+        ? '↓ following'
+        : '↓ follow'
+      : state.followLockedOff
+        ? '⏸ follow off'
+        : '↓ follow';
+  }
+  const pill = $('follow-pill');
+  if (!pill) return;
+  if (state.follow || currentTab !== 'chat') {
+    pill.hidden = true;
+    return;
+  }
+  const box = scroller();
+  const awayFromBottom = box ? box.scrollHeight - box.scrollTop - box.clientHeight > 32 : false;
+  if (!awayFromBottom && !state.busy) {
+    pill.hidden = true;
+    return;
+  }
+  pill.hidden = false;
+  pill.classList.toggle('active-stream', Boolean(state.busy));
+  if (state.busy) {
+    if (thinking) {
+      const est = Math.max(1, Math.ceil(thinking.length / 3.8));
+      pill.textContent = `↓ follow live · thinking ~${fmtTokens(est)} tok`;
+    } else if (state.phase === 'thinking') {
+      pill.textContent = '↓ follow live · deliberating…';
+    } else if (perf.liveTps > 0) {
+      pill.textContent = `↓ follow live · ${perf.liveTps.toFixed(0)} tok/s`;
+    } else {
+      pill.textContent = '↓ follow live stream';
+    }
+  } else {
+    pill.textContent = '↓ jump to latest';
+  }
+}
+
+function setFollow(on, { locked = false } = {}) {
+  state.follow = Boolean(on);
+  state.followLockedOff = !on && Boolean(locked);
+  if (state.follow) {
+    thinkingScrollPaused = false;
+    const th = $('thinking');
+    if (th && !th.hidden) th.scrollTop = th.scrollHeight;
+    scrollChatToBottom();
+  }
+  updateFollowUi();
+}
+
+function toggleFollow() {
+  if (state.follow) setFollow(false, { locked: true });
+  else setFollow(true, { locked: false });
+}
+
 function pushEntry(entry) {
   if (!entry || !entry.type) return;
-  const box = scroller();
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
   const node = renderEntry(entry);
   if (!node) return;
   node.dataset.kind = KIND[entry.type] || 'note';
   node.title = new Date().toLocaleTimeString();
   transcript().appendChild(node);
-  // Only follow if they were already at the bottom; yanking the view while someone
-  // reads scrollback is the most irritating thing a live log can do.
-  if (atBottom) box.scrollTop = box.scrollHeight;
+  if (state.follow) scrollChatToBottom();
+  else updateFollowUi();
 }
 
 /** A <details> entry: native collapse, keyboard accessible, no state of our own. */
@@ -528,39 +627,100 @@ function schedulePaint() {
   if (paintFrame) return;
   paintFrame = requestAnimationFrame(() => {
     paintFrame = null;
+    let grew = false;
     if (pendingPaint.live !== null) {
       const text = pendingPaint.live;
       pendingPaint.live = null;
       const n = $('live');
       n.textContent = text;
       n.hidden = !text;
-      if (text) {
-        // Measure before the write has a chance to move it, and only follow if they were
-        // already at the bottom; yanking the view while someone reads scrollback is the
-        // most irritating thing a live log can do.
-        const box = scroller();
-        if (box.scrollHeight - box.scrollTop - box.clientHeight < 120) {
-          box.scrollTop = box.scrollHeight;
-        }
-      }
+      if (text) grew = true;
     }
     if (pendingPaint.thinking !== null) {
       const text = pendingPaint.thinking;
       pendingPaint.thinking = null;
       paintThinkingDom(text);
+      if (text) grew = true;
+    }
+    renderLiveControlBar();
+    if (grew) {
+      if (state.follow) scrollChatToBottom();
+      else updateFollowUi();
     }
   });
+}
+
+function renderLiveControlBar() {
+  const bar = $('thinking-bar');
+  const dot = $('thinking-phase-dot');
+  const meta = $('thinking-meta');
+  const gauge = $('thinking-gauge');
+  const fill = $('thinking-gauge-fill');
+  const exp = $('think-expand');
+  const actBtn = $('act-now');
+
+  if (!state.busy && !thinking && !live) {
+    bar.hidden = true;
+    gauge.hidden = true;
+    exp.hidden = true;
+    return;
+  }
+
+  bar.hidden = false;
+  const tb = state.session?.thinkBudget;
+  const hasCap = typeof tb === 'number' && tb > 0;
+  const elapsedSec = state.turnStartedAt ? ((Date.now() - state.turnStartedAt) / 1000).toFixed(1) : null;
+
+  if (thinking) {
+    dot.className = 'phase-dot';
+    const est = Math.max(1, Math.ceil(thinking.length / 3.8));
+    meta.textContent =
+      `thinking · ~${fmtTokens(est)}/${fmtThinkBudget(tb)} tok` +
+      (elapsedSec ? ` · ${elapsedSec}s` : '');
+    gauge.hidden = false;
+    const ratio = hasCap ? Math.min(1, est / tb) : Math.min(1, est / 4096);
+    fill.style.width = `${Math.round(ratio * 100)}%`;
+    fill.className = hasCap && ratio >= 0.85 ? 'hot' : hasCap && ratio >= 0.65 ? 'warn' : '';
+    exp.hidden = thinking.length < 300;
+    exp.textContent = state.thinkExpanded ? 'clamp' : 'expand';
+    actBtn.hidden = false;
+  } else if (state.phase === 'thinking' && !live) {
+    dot.className = 'phase-dot';
+    const hiddenNote = state.session?.thinkingVisible === false ? ' (stream hidden)' : '';
+    meta.textContent =
+      `deliberating${hiddenNote} · think:${fmtThinkBudget(tb)}` +
+      (elapsedSec ? ` · ${elapsedSec}s` : '');
+    gauge.hidden = true;
+    exp.hidden = true;
+    actBtn.hidden = false;
+  } else if (state.phase === 'ops') {
+    dot.className = 'phase-dot ops';
+    meta.textContent = $('status').textContent || 'running ops…';
+    gauge.hidden = true;
+    exp.hidden = true;
+    actBtn.hidden = true;
+  } else {
+    dot.className = 'phase-dot streaming';
+    const est = Math.max(1, Math.ceil((live || '').length / 3.8));
+    const rate = perf.liveTps > 0 ? ` · ${perf.liveTps.toFixed(0)} tok/s` : '';
+    meta.textContent = `streaming · ~${fmtTokens(est)} tok${rate}`;
+    gauge.hidden = true;
+    exp.hidden = true;
+    actBtn.hidden = false;
+  }
 }
 
 function paintThinkingDom(text) {
   const n = $('thinking');
   n.textContent = text;
   n.hidden = !text;
-  $('thinking-bar').hidden = !text;
-  if (text) {
-    const est = Math.max(1, Math.ceil(text.length / 3.8));
-    $('thinking-meta').textContent = `thinking · ~${fmtTokens(est)}/${fmtThinkBudget(state.session?.thinkBudget)} tok`;
+  n.classList.toggle('expanded', Boolean(state.thinkExpanded));
+  if (!text) {
+    thinkingScrollPaused = false;
+  } else if (state.follow && !thinkingScrollPaused) {
+    n.scrollTop = n.scrollHeight;
   }
+  renderLiveControlBar();
 }
 
 function setLive(text) {
@@ -592,20 +752,45 @@ function flushPaint() {
     paintThinkingDom(pendingPaint.thinking);
     pendingPaint.thinking = null;
   }
+  renderLiveControlBar();
 }
 
 function setStatus(text) {
   const n = $('status');
   n.textContent = text || '';
   n.hidden = !text;
+  if (text && state.follow) scrollChatToBottom();
+}
+
+function syncComposerState() {
+  const busy = state.busy;
+  const inDeliberation = busy && state.phase === 'thinking' && !live;
+  const draft = ($('input')?.value || '').trim();
+  const bang = draft.startsWith('!') && draft.length > 1;
+
+  $('cancel').hidden = !busy;
+  $('interrupt-steer').hidden = !busy || inDeliberation;
+
+  if (!busy) {
+    $('send').textContent = 'send';
+    $('input').placeholder = 'message, or / for commands — enter sends, shift+enter newline';
+  } else if (inDeliberation) {
+    $('send').textContent = 'steer now';
+    $('input').placeholder = 'steer & cut <think> immediately — enter interrupts thinking';
+  } else {
+    $('send').textContent = bang ? 'interrupt!' : 'steer';
+    $('input').placeholder =
+      'steer next step — enter queues (! prefix or ctrl+enter interrupts now)';
+  }
+  updateFollowUi();
 }
 
 function setBusy(busy) {
   state.busy = busy;
-  $('cancel').hidden = !busy;
-  $('input').placeholder = busy
-    ? 'steer the running turn — enter sends'
-    : 'message, or / for commands — enter sends, shift+enter newline';
+  if (!busy) state.phase = 'idle';
+  else if (state.phase === 'idle') state.phase = 'thinking';
+  syncComposerState();
+  renderLiveControlBar();
 }
 
 function setConnected(on) {
@@ -628,7 +813,11 @@ function renderQueue() {
     : '';
 }
 
-// --- header / stats ---
+// --- header / thinking controls / stats ---
+
+const THINK_LADDER = [0, 512, 1024, 2048, 4096, 8192, 16384, 32768, null];
+const EFFORT_LADDER = ['low', 'medium', 'high', 'xhigh', 'max'];
+const OUT_LADDER = [4096, 8192, 16384, 32768, 65536, 131072];
 
 function fmtThinkBudget(tb) {
   if (tb === 0) return 'off';
@@ -636,14 +825,92 @@ function fmtThinkBudget(tb) {
   return fmtTokens(tb);
 }
 
+function renderThinkPop() {
+  const pop = $('think-pop');
+  if (!pop || pop.hidden || !state.session) return;
+  const d = state.session;
+  const visBtn = $('tp-vis');
+  const isGemini = d.provider === 'gemini';
+  const visible = d.thinkingVisible !== false;
+  visBtn.textContent = isGemini ? 'stream: on (gemini)' : `stream: ${visible ? 'visible' : 'hidden'}`;
+  visBtn.setAttribute('aria-pressed', String(visible));
+  visBtn.disabled = isGemini;
+
+  const tBox = $('tp-think-steps');
+  tBox.innerHTML = '';
+  for (const step of THINK_LADDER) {
+    const label = fmtThinkBudget(step);
+    const b = el('button', 'chip', label);
+    const active = step === null ? d.thinkBudget == null : d.thinkBudget === step;
+    b.setAttribute('aria-pressed', String(active));
+    b.onclick = () => updateBudget({ thinkBudget: step === null ? 'auto' : step });
+    tBox.appendChild(b);
+  }
+
+  const effRow = $('tp-effort-row');
+  const effBox = $('tp-efforts');
+  effBox.innerHTML = '';
+  if (d.effortSupported === false && !d.effort) {
+    effRow.hidden = true;
+  } else {
+    effRow.hidden = false;
+    for (const eff of EFFORT_LADDER) {
+      const b = el('button', 'chip', eff);
+      b.setAttribute('aria-pressed', String(d.effort === eff));
+      b.onclick = () => updateBudget({ effort: eff });
+      effBox.appendChild(b);
+    }
+  }
+
+  const oBox = $('tp-out-steps');
+  oBox.innerHTML = '';
+  const cap = Number(d.maxOutput) || 65536;
+  const steps = [...new Set([...OUT_LADDER.filter((x) => x <= cap), cap])].sort((a, b) => a - b);
+  for (const val of steps) {
+    const b = el('button', 'chip', fmtTokens(val));
+    b.setAttribute('aria-pressed', String(d.maxTokens === val));
+    b.onclick = () => updateBudget({ maxTokens: val });
+    oBox.appendChild(b);
+  }
+}
+
+async function updateBudget(payload) {
+  try {
+    const r = await api('/api/budget', payload);
+    if (state.session) {
+      state.session.thinkBudget = r.thinkBudget;
+      state.session.maxTokens = r.maxTokens;
+      if (r.effort !== undefined) state.session.effort = r.effort;
+      if (r.thinkingVisible !== undefined) state.session.thinkingVisible = r.thinkingVisible;
+      renderHeader(state.session);
+      renderLiveControlBar();
+    }
+  } catch (e) {
+    pushEntry({ type: 'error', message: e.message });
+  }
+}
+
+function toggleThinkPop(open) {
+  const pop = $('think-pop');
+  const next = open ?? pop.hidden;
+  pop.hidden = !next;
+  if (next) {
+    closePop();
+    renderThinkPop();
+  }
+}
+
 function renderHeader(d) {
   $('model').textContent = `${d.provider}/${d.model}`;
   $('cwd').textContent = d.cwd || '';
   $('codemode-badge').hidden = !d.codeMode;
+  const effPart = d.effort ? ` · ${d.effort}` : '';
   const outPart = d.maxTokens ? ` · out:${fmtTokens(d.maxTokens)}` : '';
-  $('budget-chip').textContent = `think:${fmtThinkBudget(d.thinkBudget)}${outPart}`;
+  const visPart = d.thinkingVisible === false ? ' (hidden)' : '';
+  $('budget-chip').textContent = `think:${fmtThinkBudget(d.thinkBudget)}${visPart}${effPart}${outPart}`;
   if (d.stats) renderStats({ ...d.stats, total: d.stats.cost });
   if (d.yolo) $('model').style.color = 'var(--red)';
+  renderThinkPop();
 }
 
 function renderStats(u) {
@@ -1754,6 +2021,10 @@ function startLiveMeter() {
     perf.liveTps = perf.chars / 4;
     perf.chars = 0;
     drawSpark();
+    if (state.busy) {
+      renderLiveControlBar();
+      if (!state.follow) updateFollowUi();
+    }
   }, 1000);
 }
 
@@ -2027,6 +2298,7 @@ function drawPop() {
 
 function openPop() {
   if (currentTab === 'perf') return; // the full pane is already showing this
+  $('think-pop').hidden = true;
   $('perf-pop').hidden = false;
   // Draw from what we have so the overlay appears on the same frame as the hover, then
   // refresh. Without the refetch the accumulator extrapolates from whenever perf was
@@ -2328,19 +2600,55 @@ async function answer(allow) {
 
 // --- composer ---
 
-async function send() {
+async function send({ preempt = false } = {}) {
   const input = $('input');
   const text = input.value.trim();
-  if (!text) return;
+  if (!text) {
+    if (preempt && state.busy) {
+      await triggerActNow();
+    }
+    return;
+  }
   state.history.unshift(text);
   state.histIdx = -1;
   input.value = '';
   resize(input);
   hideComplete();
+  syncComposerState();
+  if (!state.follow && !state.followLockedOff) setFollow(true);
   // The echo comes back over the event stream like every other entry: the harness is
   // the single writer, so nothing here is applied optimistically.
   try {
-    await api('/api/submit', { text });
+    await api('/api/submit', preempt ? { text, preempt: true } : { text });
+  } catch (e) {
+    pushEntry({ type: 'error', message: e.message });
+  }
+}
+
+async function triggerActNow() {
+  if (!state.busy) return;
+  if (!state.follow && !state.followLockedOff) setFollow(true);
+  try {
+    await api('/api/act', {});
+  } catch (e) {
+    pushEntry({ type: 'error', message: e.message });
+  }
+}
+
+async function triggerNudge({ preempt = false } = {}) {
+  const input = $('input');
+  const note = input.value.trim();
+  if (note) {
+    state.history.unshift(note);
+    state.histIdx = -1;
+    input.value = '';
+    resize(input);
+    hideComplete();
+    syncComposerState();
+  }
+  if (!state.follow && !state.followLockedOff) setFollow(true);
+  try {
+    await api('/api/nudge', { ...(note ? { note } : {}), ...(preempt ? { preempt: true } : {}) });
   } catch (e) {
     pushEntry({ type: 'error', message: e.message });
   }
@@ -2432,6 +2740,8 @@ function setTab(name) {
   // open is the only one that waits on the network.
   if (name === 'models' && !models.loaded) loadModels();
   if (name === 'art') loadArtifacts();
+  if (name === 'chat' && state.follow) scrollChatToBottom();
+  updateFollowUi();
 }
 
 // --- wiring ---
@@ -2443,6 +2753,7 @@ function bind() {
     recordLocalTyping();
     resize(input);
     updateComplete();
+    syncComposerState();
   });
 
   input.addEventListener('paste', async (e) => {
@@ -2490,6 +2801,11 @@ function bind() {
       if (e.key === 'Escape') return hideComplete();
     }
 
+    // Ctrl/Cmd+Enter interrupts the stream immediately with the typed steer (or triggers Act Now if empty).
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      return send({ preempt: true });
+    }
     // Enter sends, shift+enter is a newline — the REPL's binding, not a browser's.
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
@@ -2514,9 +2830,49 @@ function bind() {
     }
   });
 
-  $('send').onclick = send;
+  $('send').onclick = () => send();
+  $('interrupt-steer').onclick = () => send({ preempt: true });
+  $('nudge-btn').onclick = () => triggerNudge();
+  $('nudge-now').onclick = () => triggerNudge({ preempt: true });
   $('cancel').onclick = () => api('/api/cancel', {}).catch(() => {});
-  $('act-now').onclick = () => api('/api/act', {}).catch(() => {});
+  $('interrupt-now').onclick = () => api('/api/cancel', {}).catch(() => {});
+  $('act-now').onclick = () => triggerActNow();
+  $('think-expand').onclick = () => {
+    state.thinkExpanded = !state.thinkExpanded;
+    $('thinking').classList.toggle('expanded', state.thinkExpanded);
+    renderLiveControlBar();
+    if (state.follow) scrollChatToBottom();
+  };
+  $('follow-btn').onclick = () => toggleFollow();
+  $('follow-pill').onclick = () => setFollow(true);
+  $('tp-close').onclick = () => toggleThinkPop(false);
+  $('tp-vis').onclick = () => {
+    if (!state.session || state.session.provider === 'gemini') return;
+    updateBudget({ thinkingVisible: state.session.thinkingVisible === false });
+  };
+
+  scroller().addEventListener('scroll', () => {
+    if (Date.now() - programmaticScrollAt < 80) return;
+    const box = scroller();
+    const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+    if (dist > 48) {
+      if (state.follow) {
+        state.follow = false;
+        updateFollowUi();
+      } else {
+        updateFollowUi();
+      }
+    } else if (dist <= 20) {
+      if (!state.follow && !state.followLockedOff) setFollow(true);
+      else updateFollowUi();
+    }
+  });
+  $('thinking').addEventListener('scroll', () => {
+    const th = $('thinking');
+    const dist = th.scrollHeight - th.scrollTop - th.clientHeight;
+    thinkingScrollPaused = dist > 32;
+  });
+
   $('budget-chip').addEventListener('wheel', (e) => {
     e.preventDefault();
     const target = e.shiftKey || e.ctrlKey || e.altKey ? 'out' : 'think';
@@ -2527,21 +2883,12 @@ function bind() {
           state.session.thinkBudget = r.thinkBudget;
           state.session.maxTokens = r.maxTokens;
           renderHeader(state.session);
+          renderLiveControlBar();
         }
       })
       .catch(() => {});
   }, { passive: false });
-  $('budget-chip').onclick = () => {
-    api('/api/budget', { step: { target: 'think', dir: 'down' } })
-      .then((r) => {
-        if (state.session) {
-          state.session.thinkBudget = r.thinkBudget;
-          state.session.maxTokens = r.maxTokens;
-          renderHeader(state.session);
-        }
-      })
-      .catch(() => {});
-  };
+  $('budget-chip').onclick = () => toggleThinkPop();
   $('approve-yes').onclick = () => answer(true);
   $('approve-edit').onclick = startApprovalEdit;
   $('approve-no').onclick = () => answer(false);
@@ -2650,6 +2997,13 @@ function bind() {
   $('ctx-compact').onclick = compactNow;
   $('ctx-seg-close').onclick = () => { $('ctx-segment').hidden = true; };
 
+  document.addEventListener('mousedown', (e) => {
+    const tPop = $('think-pop');
+    if (!tPop.hidden && !tPop.contains(e.target) && !$('budget-chip').contains(e.target)) {
+      toggleThinkPop(false);
+    }
+  });
+
   // Global keys, matching the REPL where a browser allows it.
   document.addEventListener('keydown', (e) => {
     if (state.pendingApproval) {
@@ -2658,13 +3012,24 @@ function bind() {
     }
     if (e.key === 'Escape') {
       if (completeItems.length) return hideComplete();
+      if (!$('think-pop').hidden) return toggleThinkPop(false);
       if (!$('perf-pop').hidden) return closePop();
       if (state.busy) api('/api/cancel', {}).catch(() => {});
       return;
     }
-    if (((e.ctrlKey && (e.key === 'o' || e.key === 'f')) || (e.altKey && e.key.toLowerCase() === 'a')) && state.busy && !$('thinking').hidden) {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'f') {
       e.preventDefault();
-      api('/api/act', {}).catch(() => {});
+      toggleFollow();
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      triggerNudge();
+      return;
+    }
+    if (((e.ctrlKey && e.key === 'o') || (e.altKey && e.key.toLowerCase() === 'a')) && state.busy) {
+      e.preventDefault();
+      triggerActNow();
       return;
     }
     if (e.ctrlKey && e.key === 'g') { e.preventDefault(); setTab(currentTab === 'ctx' ? 'chat' : 'ctx'); }

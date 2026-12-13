@@ -224,7 +224,20 @@ function completeSlashArgs(value, cursor, session, { cwd } = {}) {
       return matchWords(['on', 'off', '--prompt', '--state', '--clear-state']);
 
     case '/think':
-      return matchWords(['off', '256', '512', '1k', '2k', '4k', '8k', '16k', '32k', 'auto']);
+      return matchWords([
+        'off',
+        '256',
+        '512',
+        '1k',
+        '2k',
+        '4k',
+        '8k',
+        '16k',
+        '32k',
+        'auto',
+        'show',
+        'hide',
+      ]);
 
     case '/budget':
       if (priorWords.length === 0) {

@@ -244,10 +244,32 @@ export class Agent extends EventEmitter {
     const cleanSteer = String(steerText || '').trim();
     if (this.inThinkingPhase && typeof this.onBridgeControl === 'function') {
       const bridgeRes = this.onBridgeControl({ action: 'act_now', steerNote: cleanSteer });
-      if (bridgeRes?.handledInStream || bridgeRes?.asyncHttp) {
+      if (bridgeRes?.handledInStream) {
         if (cleanSteer) {
-          this.log.event('steer', { text: cleanSteer, inStream: true });
+          this.log?.event?.('steer', { text: cleanSteer, inStream: true });
         }
+        return { ok: true, mode: 'in-stream-kv' };
+      }
+      if (bridgeRes?.asyncHttp && bridgeRes.verifyPromise) {
+        const targetReqAc = this.streamController;
+        bridgeRes.verifyPromise.then((resolved) => {
+          if (resolved?.handledInStream) {
+            if (cleanSteer) this.log?.event?.('steer', { text: cleanSteer, inStream: true });
+            return;
+          }
+          // Non-Baffle loopback server (Ollama, vLLM, LM Studio, local proxy without /v1/control):
+          // fall back immediately to stream preemption without losing the operator's steer.
+          if (!this.busy) return;
+          if (cleanSteer) {
+            this.steers.push({ text: cleanSteer, segments: [] });
+            this.emit('steer-queued', { text: cleanSteer, queued: this.steers.length });
+          }
+          if (targetReqAc && this.streamController === targetReqAc && !targetReqAc.signal.aborted) {
+            this.preemptReason = cleanSteer ? 'steer' : 'act-now';
+            if (this.cfg) this.cfg._skipThinkingOnce = true;
+            targetReqAc.abort();
+          }
+        });
         return { ok: true, mode: 'in-stream-kv' };
       }
     }
@@ -255,10 +277,44 @@ export class Agent extends EventEmitter {
       this.steers.push({ text: cleanSteer, segments: [] });
       this.emit('steer-queued', { text: cleanSteer, queued: this.steers.length });
     }
+    const activeStream = this.streamController;
     this.preemptReason = cleanSteer ? 'steer' : 'act-now';
     if (this.cfg) this.cfg._skipThinkingOnce = true;
-    this.streamController?.abort();
-    return { ok: true, mode: 'preempt-turn' };
+    activeStream?.abort();
+    return { ok: true, mode: activeStream ? 'preempt-turn' : 'next-turn' };
+  }
+
+  /**
+   * Nudge the model toward concrete progress (`da_ops` or a direct conclusion).
+   *
+   * - During thinking/deliberation (or with `opts.preempt`): cuts deliberation via `actNow`
+   *   so the model acts immediately.
+   * - During visible text/`da_ops` streaming: queues a step-boundary steer so any in-flight
+   *   batch finishes cleanly before applying the nudge.
+   * - When idle: returns `{ ok: false, mode: 'idle', prompt }` so the caller can dispatch
+   *   a continuation run.
+   *
+   * @param {string} [note]
+   * @param {{preempt?: boolean}} [opts]
+   */
+  nudge(note = '', opts = {}) {
+    const clean = String(note || '').trim();
+    const fallbackPrompt =
+      this.prompts?.nudge ||
+      'Continue from where you left off: emit a da_ops block to make progress, or state plainly that the work is complete.';
+    const effective = clean || fallbackPrompt;
+    if (!this.busy) {
+      return { ok: false, mode: 'idle', prompt: effective };
+    }
+    if (opts?.preempt || this.inThinkingPhase) {
+      const res = this.actNow(
+        clean ||
+          'Stop deliberating and take the next concrete step now: emit your da_ops batch or concise answer.',
+      );
+      return { ...res, nudged: true };
+    }
+    this.steer(effective, [], { preempt: false });
+    return { ok: true, mode: 'queued-step', nudged: true };
   }
 
   /**
@@ -618,18 +674,39 @@ export class Agent extends EventEmitter {
         }
         if (turn.preempted) {
           const pReason = turn.preemptReason;
+          const partialText = (turn.text || '').trim();
           if (pReason === 'act-now' && !this.steers.length) {
-            const thoughtNote = turn.thinking
-              ? `[Operator pressed Act Now after ${turn.thinking.length.toLocaleString()} chars of reasoning — skip further deliberation and emit your da_ops batch or direct answer immediately.]`
-              : '[Operator pressed Act Now — emit your da_ops batch or direct answer immediately.]';
-            this.ledger.add({ type: 'assistant', label: 'interrupted thinking', role: 'assistant', text: '(thinking interrupted by operator)' });
-            this.ledger.add({ type: 'op-result', label: 'act now', role: 'user', text: thoughtNote });
-          } else if ((turn.text || '').trim()) {
+            if (partialText) {
+              this.ledger.add({
+                type: 'assistant',
+                label: 'preempted turn',
+                role: 'assistant',
+                text: `${partialText}\n\n[interrupted mid-stream by operator — act now]`,
+              });
+              this.ledger.add({
+                type: 'op-result',
+                label: 'act now',
+                role: 'user',
+                text: '[Operator pressed Act Now to cut the stream — skip preamble and emit your da_ops batch or concise conclusion immediately.]',
+              });
+            } else {
+              const thoughtNote = turn.thinking
+                ? `[Operator pressed Act Now after ${turn.thinking.length.toLocaleString()} chars of reasoning — skip further deliberation and emit your da_ops batch or direct answer immediately.]`
+                : '[Operator pressed Act Now — emit your da_ops batch or direct answer immediately.]';
+              this.ledger.add({
+                type: 'assistant',
+                label: 'interrupted thinking',
+                role: 'assistant',
+                text: '(thinking interrupted by operator)',
+              });
+              this.ledger.add({ type: 'op-result', label: 'act now', role: 'user', text: thoughtNote });
+            }
+          } else if (partialText) {
             this.ledger.add({
               type: 'assistant',
               label: 'preempted turn',
               role: 'assistant',
-              text: `${turn.text.trim()}\n\n[interrupted mid-stream by operator steer]`,
+              text: `${partialText}\n\n[interrupted mid-stream by operator steer]`,
             });
           }
           continue;
@@ -1104,8 +1181,12 @@ export class Agent extends EventEmitter {
     let effort = this.cfg.effort;
     let attemptBase = 0;
 
-    if (this.cfg?._skipThinkingOnce && typeof this.makeProvider === 'function' && this.cfg?.model?.effort) {
-      effort = LOWER_EFFORT[LOWER_EFFORT[effort]] || LOWER_EFFORT[effort] || 'low';
+    if (
+      (this.cfg?._skipThinkingOnce || this.cfg?.thinkBudget === 0) &&
+      typeof this.makeProvider === 'function' &&
+      this.cfg?.model?.effort
+    ) {
+      effort = 'low';
       provider = this.makeProvider(this.cfg.model.id, { effort });
     }
 
@@ -1291,7 +1372,10 @@ export class Agent extends EventEmitter {
       if (this.controller.signal.aborted) reqAc.abort();
       else this.controller.signal.addEventListener('abort', onRunAbort, { once: true });
       this.streamController = reqAc;
-      this.inThinkingPhase = false;
+      // Treat the pre-first-visible-token window (including silent server-side reasoning
+      // on Grok, OpenAI Chat, and unverified OpenAI orgs) as the deliberation phase so
+      // steers and Act Now preempt immediately instead of waiting for text to start.
+      this.inThinkingPhase = true;
       this.preemptReason = null;
 
       try {
@@ -1345,11 +1429,17 @@ export class Agent extends EventEmitter {
               usage = ev;
               break;
             case 'tool_calls':
+              this.inThinkingPhase = false;
               toolCalls = ev.calls || [];
               break;
             case 'stop':
               stop = ev;
               break;
+          }
+          if (reqAc.signal.aborted && this.preemptReason && !this.controller.signal.aborted) {
+            const abortErr = new Error('preempted');
+            abortErr.cancelled = true;
+            throw abortErr;
           }
         }
         ttftMs = firstDeltaAt === null ? null : firstDeltaAt - requestAt;

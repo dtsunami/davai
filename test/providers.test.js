@@ -642,3 +642,238 @@ describe('createGemini thinking enforcement and leaked-prefix stripping', () => 
     );
   });
 });
+
+describe('cross-provider thinking controls, <think> splitting, and abort responsiveness', () => {
+  it('maps Anthropic effort rungs safely, supports budget-thinking Claude 4.5, and degrades on 400', async () => {
+    const { createAnthropic } = await import('../src/providers/anthropic.js');
+    const calls = [];
+    let mode = 'ok';
+    const fakeClient = {
+      messages: {
+        stream(params) {
+          calls.push(structuredClone(params));
+          const callNo = calls.length;
+          return {
+            async *[Symbol.asyncIterator]() {
+              if (mode === 'reject-max' && callNo === 1) {
+                throw Object.assign(new Error('output_config.effort max not supported'), {
+                  status: 400,
+                });
+              }
+              yield {
+                type: 'content_block_delta',
+                delta: { type: 'thinking_delta', thinking: 'weighing trade-offs' },
+              };
+              yield {
+                type: 'content_block_delta',
+                delta: { type: 'text_delta', text: 'Ready.' },
+              };
+            },
+            async finalMessage() {
+              return {
+                stop_reason: 'end_turn',
+                usage: {
+                  input_tokens: 100,
+                  output_tokens: 30,
+                  cache_read_input_tokens: 0,
+                  cache_creation_input_tokens: 0,
+                },
+              };
+            },
+          };
+        },
+      },
+    };
+
+    // 1. Adaptive model with xhigh -> mapped to 'high' (never invalid 'xhigh')
+    const opus = createAnthropic({
+      apiKey: 'sk-ant',
+      model: 'claude-opus-5-5',
+      maxTokens: 16384,
+      effort: 'xhigh',
+      thinkingVisible: true,
+      client: fakeClient,
+    });
+    const ev1 = await collect(
+      opus.send({ system: 'S', messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] }),
+    );
+    expect(calls[0].thinking).toEqual({ type: 'adaptive', display: 'summarized' });
+    expect(calls[0].output_config).toEqual({ effort: 'high' });
+    expect(ev1.find((e) => e.t === 'thinking')?.delta).toBe('weighing trade-offs');
+
+    // 2. Non-Opus rejecting 'max' -> retries automatically at 'high'
+    calls.length = 0;
+    mode = 'reject-max';
+    const sonnet5 = createAnthropic({
+      apiKey: 'sk-ant',
+      model: 'claude-sonnet-5',
+      maxTokens: 16384,
+      effort: 'max',
+      thinkingVisible: true,
+      client: fakeClient,
+    });
+    await collect(
+      sonnet5.send({
+        system: 'S',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    );
+    expect(calls).toHaveLength(2);
+    expect(calls[0].output_config).toEqual({ effort: 'max' });
+    expect(calls[1].output_config).toEqual({ effort: 'high' });
+
+    // 3. Claude 4.5 uses `{ type: 'enabled', budget_tokens }` honoring liveCfg.thinkBudget
+    calls.length = 0;
+    mode = 'ok';
+    const sonnet45 = createAnthropic({
+      apiKey: 'sk-ant',
+      model: 'claude-sonnet-4-5',
+      maxTokens: 16384,
+      effort: 'high',
+      thinkingVisible: true,
+      liveCfg: { maxTokens: 16384, thinkBudget: 4096 },
+      client: fakeClient,
+    });
+    await collect(
+      sonnet45.send({
+        system: 'S',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    );
+    expect(calls[0].thinking).toEqual({ type: 'enabled', budget_tokens: 4096 });
+  });
+
+  it('preserves OpenAI Responses reasoning.effort when an unverified org rejects reasoning.summary', async () => {
+    const calls = [];
+    const client = {
+      responses: {
+        async create(params) {
+          calls.push(structuredClone(params));
+          if (calls.length === 1) {
+            throw Object.assign(
+              new Error('Your organization must be verified to stream reasoning summary.'),
+              { status: 400 },
+            );
+          }
+          return REASONING_STREAM;
+        },
+      },
+    };
+    const adapter = createOpenAIResponses({
+      apiKey: 'sk-test',
+      model: 'gpt-5.1',
+      maxTokens: 8192,
+      effort: 'high',
+      thinkingVisible: true,
+      client,
+    });
+    await collect(
+      adapter.send({
+        system: 'S',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    );
+    expect(calls).toHaveLength(2);
+    expect(calls[0].reasoning).toEqual({ effort: 'high', summary: 'auto' });
+    expect(calls[1].reasoning).toEqual({ effort: 'high' });
+  });
+
+  it('splits leading <think>...</think> tags in Chat Completions and falls back reasoning_effort none -> low', async () => {
+    const { createOpenAI } = await import('../src/providers/openai.js');
+    const calls = [];
+    const client = {
+      chat: {
+        completions: {
+          async create(params) {
+            calls.push(structuredClone(params));
+            if (params.reasoning_effort === 'none') {
+              throw Object.assign(new Error('Invalid value: none for reasoning_effort'), {
+                status: 400,
+              });
+            }
+            return (async function* () {
+              yield { choices: [{ delta: { content: '<thi' } }] };
+              yield { choices: [{ delta: { content: 'nk>\nStep 1: check files.</th' } }] };
+              yield {
+                choices: [
+                  {
+                    delta: { content: 'ink>\nVisible answer mentioning <think> tag literally.' },
+                    finish_reason: 'stop',
+                  },
+                ],
+              };
+            })();
+          },
+        },
+      },
+    };
+
+    const grok = createOpenAI({
+      apiKey: 'xai-test',
+      model: 'grok-3-mini',
+      name: 'grok',
+      maxTokens: 8192,
+      effort: 'high',
+      thinkingVisible: true,
+      liveCfg: { maxTokens: 8192, thinkBudget: 0 },
+      client,
+    });
+    const events = await collect(
+      grok.send({
+        system: 'S',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    );
+    expect(calls.map((c) => c.reasoning_effort)).toEqual(['none', 'low']);
+    expect(events.filter((e) => e.t === 'thinking').map((e) => e.delta).join('')).toBe(
+      'Step 1: check files.',
+    );
+    expect(events.filter((e) => e.t === 'text').map((e) => e.delta).join('')).toBe(
+      'Visible answer mentioning <think> tag literally.',
+    );
+  });
+
+  it('maps Gemini 2.5 thinkingBudget from liveCfg.thinkBudget and skipThink', async () => {
+    const { createGemini } = await import('../src/providers/gemini.js');
+    const calls = [];
+    const fakeClient = {
+      models: {
+        async generateContentStream(req) {
+          calls.push(structuredClone(req));
+          return (async function* () {
+            yield { candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] };
+          })();
+        },
+      },
+    };
+    const liveCfg = { maxTokens: 8192, thinkBudget: 2048 };
+    const gem25 = createGemini({
+      apiKey: 'AIza-test',
+      model: 'gemini-2.5-flash',
+      maxTokens: 8192,
+      effort: 'high',
+      thinkingVisible: true,
+      liveCfg,
+      client: fakeClient,
+    });
+    await collect(
+      gem25.send({
+        system: 'S',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    );
+    expect(calls[0].config.thinkingConfig).toEqual({
+      includeThoughts: true,
+      thinkingBudget: 2048,
+    });
+
+    liveCfg.thinkBudget = 0;
+    await collect(
+      gem25.send({
+        system: 'S',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    );
+    expect(calls[1].config.thinkingConfig).toEqual({ thinkingBudget: 0 });
+  });
+});

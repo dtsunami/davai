@@ -29,7 +29,7 @@
         <span id="codemode-badge" class="tx-badge" title="Code Mode (tx) active — click to open REPL" hidden>tx</span>
         <span class="muted" id="cwd"></span>
         <span class="spacer"></span>
-        <button id="budget-chip" class="chip plain" title="thinking &amp; output token budgets — wheel to step (shift+wheel adjusts output), click to cycle">think:auto</button>
+        <button id="budget-chip" class="chip plain" title="thinking, effort &amp; output controls — click for panel, wheel to step think budget (shift+wheel adjusts output)">think:auto</button>
         <span class="muted" id="stats"></span>
         <button id="perf-chip" class="chip" title="throughput — hover for detail, click for the full pane">
           <canvas id="spark" width="120" height="18"></canvas>
@@ -42,6 +42,27 @@
         <button id="tab-models" class="tab">models</button>
         <button id="tab-art" class="tab">artifacts</button>
       </header>
+
+      <div id="think-pop" class="pop think-pop" hidden>
+        <div class="pop-head">
+          <strong>thinking &amp; output controls</strong>
+          <span class="spacer"></span>
+          <button id="tp-vis" class="chip" title="show or hide live reasoning stream">stream: visible</button>
+          <button id="tp-close" class="chip plain">close</button>
+        </div>
+        <div class="tp-row">
+          <span class="tp-label muted">think budget</span>
+          <div id="tp-think-steps" class="tp-chips"></div>
+        </div>
+        <div id="tp-effort-row" class="tp-row">
+          <span class="tp-label muted">effort</span>
+          <div id="tp-efforts" class="tp-chips"></div>
+        </div>
+        <div class="tp-row">
+          <span class="tp-label muted">max output</span>
+          <div id="tp-out-steps" class="tp-chips"></div>
+        </div>
+      </div>
 
       <div id="perf-pop" class="pop" hidden>
         <div class="pop-head">recent turns <span id="pop-state" class="muted"></span> <span class="muted">· click for the full pane</span></div>
@@ -60,18 +81,25 @@
             <span class="spacer"></span>
             <button id="fold-all" class="chip plain" title="collapse every folded block">fold</button>
             <button id="unfold-all" class="chip plain" title="expand every folded block">unfold</button>
+            <button id="follow-btn" class="chip follow-chip" aria-pressed="true" title="auto-follow live stream as tokens &amp; thoughts arrive (alt+f)">↓ follow</button>
           </div>
           <div id="scroll" class="scroll">
             <div id="transcript"></div>
             <div id="thinking-bar" class="thinking-bar" hidden>
+              <span id="thinking-phase-dot" class="phase-dot"></span>
               <span id="thinking-meta" class="muted">thinking</span>
+              <span id="thinking-gauge" class="thinking-gauge" hidden><i id="thinking-gauge-fill"></i></span>
               <span class="spacer"></span>
-              <button id="act-now" class="chip" title="cut reasoning and act immediately (ctrl+o / alt+a)">act now</button>
+              <button id="think-expand" class="chip plain" title="expand or clamp live thinking box height" hidden>expand</button>
+              <button id="act-now" class="chip act-chip" title="cut reasoning/preamble and act immediately (ctrl+o / alt+a)">⚡ act now</button>
+              <button id="nudge-now" class="chip nudge-chip" title="nudge model to take the next step or emit da_ops (alt+n)">nudge</button>
+              <button id="interrupt-now" class="chip no" title="interrupt &amp; stop turn immediately (esc)">stop</button>
             </div>
             <div id="thinking" class="thinking" hidden></div>
             <div id="live" class="live" hidden></div>
             <div id="status" class="status" hidden></div>
           </div>
+          <button id="follow-pill" class="follow-pill" title="jump to live edge &amp; resume auto-follow (alt+f)" hidden>↓ follow live</button>
         </section>
 
         <section id="view-perf" class="view" hidden>
@@ -262,8 +290,10 @@
             autocomplete="off"
             spellcheck="false"
           ></textarea>
+          <button id="nudge-btn" class="subtle" title="nudge model to act or continue — uses input note if typed (alt+n)">nudge</button>
+          <button id="interrupt-steer" class="warn-btn" title="interrupt stream immediately with your message (ctrl+enter)" hidden>! interrupt</button>
           <button id="send">send</button>
-          <button id="cancel" class="no" hidden>esc</button>
+          <button id="cancel" class="no" title="cancel running turn (esc)" hidden>stop</button>
         </div>
         <div id="complete" class="complete" hidden></div>
       </footer>

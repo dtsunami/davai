@@ -17,14 +17,113 @@
  * loop runs any that hold a batch (agent/native.js) and logs every one.
  */
 import OpenAI from 'openai';
-import { OPENAI_EFFORT, OPENROUTER_EFFORT, videoUnsupported, wrapError } from './base.js';
-import { iterateWithIdleTimeout } from './watchdog.js';
+import {
+  capEffortByThinkBudget,
+  OPENAI_EFFORT,
+  OPENROUTER_EFFORT,
+  videoUnsupported,
+  wrapError,
+} from './base.js';
+import { iterateWithIdleTimeout, raceWithAbort } from './watchdog.js';
+
+/**
+ * Streaming `<think>...</think>` splitter for OpenRouter routes, xAI/Grok, DeepSeek,
+ * Qwen3, vLLM, Ollama, and custom OpenAI-compatible endpoints that emit leading `<think>`
+ * tags inside `delta.content` rather than `delta.reasoning_content`.
+ *
+ * Only inspects index 0 (after optional leading whitespace) of a turn and bypasses
+ * immediately on byte 1 for normal text (or whenever native reasoning chunks arrive),
+ * so `<think>` mentioned inside prose or code blocks is never touched.
+ */
+export class ThinkTagSplitter {
+  constructor() {
+    /** @type {'init'|'think'|'text'} */
+    this.mode = 'init';
+    this.buf = '';
+  }
+
+  markNativeThinking() {
+    this.mode = 'text';
+  }
+
+  /** @returns {Array<{t: 'thinking'|'text', delta: string}>} */
+  feed(chunk) {
+    if (!chunk) return [];
+    if (this.mode === 'text') return [{ t: 'text', delta: chunk }];
+
+    const out = [];
+    this.buf += chunk;
+
+    if (this.mode === 'init') {
+      const trimmed = this.buf.replace(/^[ \t\r\n]+/, '');
+      if (!trimmed) {
+        if (this.buf.length >= 32) {
+          const txt = this.buf;
+          this.buf = '';
+          this.mode = 'text';
+          return [{ t: 'text', delta: txt }];
+        }
+        return out;
+      }
+      if (trimmed.startsWith('<think>')) {
+        this.mode = 'think';
+        this.buf = trimmed.slice(7).replace(/^\r?\n/, '');
+      } else if ('<think>'.startsWith(trimmed)) {
+        return out;
+      } else {
+        const txt = this.buf;
+        this.buf = '';
+        this.mode = 'text';
+        return [{ t: 'text', delta: txt }];
+      }
+    }
+
+    // mode === 'think'
+    if (!this.buf) return out;
+    const closeIdx = this.buf.indexOf('</think>');
+    if (closeIdx !== -1) {
+      const thought = this.buf.slice(0, closeIdx);
+      const rest = this.buf.slice(closeIdx + 8).replace(/^\r?\n/, '');
+      this.buf = '';
+      this.mode = 'text';
+      if (thought) out.push({ t: 'thinking', delta: thought });
+      if (rest) out.push({ t: 'text', delta: rest });
+      return out;
+    }
+
+    let hold = 0;
+    for (let k = Math.min(7, this.buf.length); k >= 1; k--) {
+      if (this.buf.endsWith('</think>'.slice(0, k))) {
+        hold = k;
+        break;
+      }
+    }
+    const safeLen = this.buf.length - hold;
+    if (safeLen > 0) {
+      out.push({ t: 'thinking', delta: this.buf.slice(0, safeLen) });
+      this.buf = this.buf.slice(safeLen);
+    }
+    return out;
+  }
+
+  /** @returns {Array<{t: 'thinking'|'text', delta: string}>} */
+  flush() {
+    if (!this.buf) return [];
+    const rem = this.buf;
+    const kind = this.mode === 'think' ? 'thinking' : 'text';
+    this.buf = '';
+    this.mode = 'text';
+    return [{ t: kind, delta: rem }];
+  }
+}
 
 export function createOpenAI({
   apiKey,
   model,
   maxTokens,
   effort,
+  hasEffortOverride = false,
+  thinkingVisible = undefined,
   temperature,
   baseURL = undefined,
   defaultHeaders = undefined,
@@ -39,6 +138,8 @@ export function createOpenAI({
     timeout: 10 * 60 * 1000,
   }),
 }) {
+  /** Remember if this specific model rejected all reasoning parameters so we don't 400 every turn. */
+  let reasoningUnsupported = false;
 
   return {
     name,
@@ -46,8 +147,10 @@ export function createOpenAI({
 
     async *send({ system, messages, signal }) {
       const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
+      const effThinkingVisible = liveCfg?.thinkingVisible ?? thinkingVisible;
+      const rawEffort = hasEffortOverride ? effort : (liveCfg?.effort ?? effort);
       const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
-      const effEffort = skipThink ? 'minimal' : effort;
+      const baseEffort = skipThink ? 'low' : capEffortByThinkBudget(rawEffort, liveCfg?.thinkBudget);
       const params = {
         model,
         max_completion_tokens: effMaxTokens,
@@ -59,42 +162,65 @@ export function createOpenAI({
         stream_options: { include_usage: true },
       };
       if (temperature != null) params.temperature = temperature;
-      if (effEffort) {
+      if (baseEffort && !reasoningUnsupported) {
         if (name === 'openrouter') {
-          params.reasoning = { effort: OPENROUTER_EFFORT[effEffort] || 'medium' };
+          params.reasoning = {
+            effort: skipThink ? 'low' : OPENROUTER_EFFORT[baseEffort] || 'medium',
+            ...(effThinkingVisible === false ? { exclude: true } : {}),
+          };
         } else {
-          params.reasoning_effort = skipThink ? 'none' : OPENAI_EFFORT[effEffort] || 'medium';
+          params.reasoning_effort = skipThink ? 'none' : OPENAI_EFFORT[baseEffort] || 'medium';
         }
       }
 
       let stream;
       try {
-        stream = await client.chat.completions.create(params, { signal });
+        stream = await raceWithAbort(client.chat.completions.create(params, { signal }), signal);
       } catch (err) {
         // Whichever hint this adapter sent, not a fixed one: OpenRouter carries
         // `reasoning`, everyone else `reasoning_effort`.
         const hint = params.reasoning ? 'reasoning' : params.reasoning_effort ? 'reasoning_effort' : null;
-        if (err?.status === 400 && hint) {
-          delete params[hint];
-          try {
-            stream = await client.chat.completions.create(params, { signal });
-          } catch (retryErr) {
-            // Both errors matter and neither subsumes the other: the first names the
-            // field that was just stripped, the second is whatever is wrong *besides*
-            // that. Reporting only the second is how a reasoning-hint rejection and a
-            // genuine bad-request became the same opaque line.
-            const e = wrapError(retryErr, name);
-            const first = wrapError(err, name);
-            if (first.message !== e.message) {
-              e.detail = [
-                `before stripping ${hint}: ${first.detail || first.message}`,
-                `after: ${e.detail || e.message}`,
-              ].join('\n---\n');
+        if (err?.status === 400 && !signal?.aborted && hint) {
+          // Models like o3, gpt-5-mini, and grok-3-mini reject `reasoning_effort: 'none'`
+          // with 400 while accepting `'low'`. Try `'low'` before stripping `reasoning_effort`
+          // altogether (which would accidentally restore full default thinking on Act Now!).
+          if (hint === 'reasoning_effort' && params.reasoning_effort === 'none') {
+            params.reasoning_effort = 'low';
+            try {
+              stream = await raceWithAbort(
+                client.chat.completions.create(params, { signal }),
+                signal,
+              );
+            } catch (lowErr) {
+              if (lowErr?.status === 400 && !signal?.aborted) {
+                delete params.reasoning_effort;
+                reasoningUnsupported = true;
+                try {
+                  stream = await raceWithAbort(
+                    client.chat.completions.create(params, { signal }),
+                    signal,
+                  );
+                } catch (finalErr) {
+                  throw attachStrippedDetail(finalErr, err, hint, name, signal);
+                }
+              } else {
+                throw wrapError(lowErr, name, { signal });
+              }
             }
-            throw e;
+          } else {
+            delete params[hint];
+            reasoningUnsupported = true;
+            try {
+              stream = await raceWithAbort(
+                client.chat.completions.create(params, { signal }),
+                signal,
+              );
+            } catch (retryErr) {
+              throw attachStrippedDetail(retryErr, err, hint, name, signal);
+            }
           }
         } else {
-          throw wrapError(err, name);
+          throw wrapError(err, name, { signal });
         }
       }
 
@@ -102,6 +228,7 @@ export function createOpenAI({
       let finish = null;
       /** @type {Map<number, {id?: string, name: string, args: string}>} */
       const toolCalls = new Map();
+      const splitter = new ThinkTagSplitter();
       const watchdogOpts = {
         signal,
         ...(streamTimeout != null ? { firstChunkMs: streamTimeout, idleMs: streamTimeout } : {}),
@@ -112,16 +239,41 @@ export function createOpenAI({
           const choice = chunk.choices?.[0];
           if (!choice) continue;
           const d = choice.delta;
-          if (d?.content) yield* contentDeltas(d.content);
           // OpenRouter normalizes reasoning deltas onto `delta.reasoning`, while xAI/DeepSeek
           // use `delta.reasoning_content`. Handle both without duplicating if a backend sets both.
           const reasoningDelta = d?.reasoning_content || (typeof d?.reasoning === 'string' ? d.reasoning : '');
-          if (reasoningDelta) yield { t: 'thinking', delta: reasoningDelta };
+          if (reasoningDelta) {
+            splitter.markNativeThinking();
+            if (effThinkingVisible !== false) yield { t: 'thinking', delta: reasoningDelta };
+          }
+          if (d?.content) {
+            for (const ev of contentDeltas(d.content)) {
+              if (ev.t === 'thinking') {
+                splitter.markNativeThinking();
+                if (effThinkingVisible !== false) yield ev;
+              } else {
+                for (const splitEv of splitter.feed(ev.delta)) {
+                  if (splitEv.t === 'thinking') {
+                    if (effThinkingVisible !== false) yield splitEv;
+                  } else {
+                    yield splitEv;
+                  }
+                }
+              }
+            }
+          }
           if (d?.tool_calls) mergeToolCallDeltas(toolCalls, d.tool_calls);
           if (choice.finish_reason) finish = choice.finish_reason;
         }
+        for (const tailEv of splitter.flush()) {
+          if (tailEv.t === 'thinking') {
+            if (effThinkingVisible !== false) yield tailEv;
+          } else {
+            yield tailEv;
+          }
+        }
       } catch (err) {
-        throw wrapError(err, name);
+        throw wrapError(err, name, { signal });
       }
 
       if (toolCalls.size) yield { t: 'tool_calls', calls: [...toolCalls.values()] };
@@ -159,6 +311,22 @@ export function createOpenAI({
       return null; // no pre-flight endpoint; the heuristic covers it
     },
   };
+}
+
+function attachStrippedDetail(retryErr, firstErr, hint, name, signal) {
+  // Both errors matter and neither subsumes the other: the first names the
+  // field that was just stripped, the second is whatever is wrong *besides*
+  // that. Reporting only the second is how a reasoning-hint rejection and a
+  // genuine bad-request became the same opaque line.
+  const e = wrapError(retryErr, name, { signal });
+  const first = wrapError(firstErr, name, { signal });
+  if (first.message !== e.message) {
+    e.detail = [
+      `before stripping ${hint}: ${first.detail || first.message}`,
+      `after: ${e.detail || e.message}`,
+    ].join('\n---\n');
+  }
+  return e;
 }
 
 /**

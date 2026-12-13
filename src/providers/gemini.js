@@ -4,8 +4,8 @@
  */
 import { GoogleGenAI } from '@google/genai';
 import { hasUnclosedInlineTicks } from '../agent/parser.js';
-import { wrapError } from './base.js';
-import { iterateWithIdleTimeout } from './watchdog.js';
+import { capEffortByThinkBudget, wrapError } from './base.js';
+import { iterateWithIdleTimeout, raceWithAbort } from './watchdog.js';
 
 /**
  * Localized thought-block headers Gemini 4 emits at index 0 of `part.text` when an
@@ -43,6 +43,18 @@ export const GEMINI_THINKING_LEVEL = {
 function supportsGeminiThinkingLevel(modelId) {
   return /^gemini-(?:[3-9]|\d{2})/i.test(String(modelId || ''));
 }
+
+function supportsGeminiThinkingBudget(modelId) {
+  return /^gemini-2\.5/i.test(String(modelId || ''));
+}
+
+const GEMINI_25_EFFORT_BUDGET = {
+  low: 1024,
+  medium: 8192,
+  high: 16384,
+  xhigh: 24576,
+  max: 24576,
+};
 
 /**
  * True while an initial chunk buffer without a newline yet can still grow into a
@@ -493,6 +505,7 @@ export function createGemini({
   model,
   maxTokens,
   effort,
+  hasEffortOverride = false,
   temperature,
   thinkingVisible,
   baseURL,
@@ -530,25 +543,43 @@ export function createGemini({
     async *send({ system, messages, signal }) {
       const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
       const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
-      const effEffort = skipThink ? 'low' : effort;
+      const rawEffort = hasEffortOverride ? effort : (liveCfg?.effort ?? effort);
+      const effEffort = skipThink ? 'low' : capEffortByThinkBudget(rawEffort, liveCfg?.thinkBudget);
       const thinkingLevel =
         effEffort && supportsGeminiThinkingLevel(model)
           ? GEMINI_THINKING_LEVEL[effEffort]
           : undefined;
+
+      let thinkingBudget;
+      if (!thinkingLevel && supportsGeminiThinkingBudget(model)) {
+        if (skipThink) {
+          thinkingBudget = /pro/i.test(model) ? 128 : 0;
+        } else if (typeof liveCfg?.thinkBudget === 'number' && liveCfg.thinkBudget > 0) {
+          thinkingBudget = Math.min(24576, Math.max(128, liveCfg.thinkBudget));
+        } else if (effEffort) {
+          thinkingBudget = GEMINI_25_EFFORT_BUDGET[effEffort];
+        }
+      }
+
       const baseConfig = {
         systemInstruction: system,
         maxOutputTokens: effMaxTokens,
         ...(temperature != null ? { temperature } : {}),
         ...(signal ? { abortSignal: signal } : {}),
       };
+      const thinkingConfig =
+        thinkingBudget === 0
+          ? { thinkingBudget: 0 }
+          : {
+              includeThoughts: true,
+              ...(thinkingLevel ? { thinkingLevel } : {}),
+              ...(thinkingBudget != null ? { thinkingBudget } : {}),
+            };
       const config = {
         ...baseConfig,
         // Always request structured thought parts on Gemini (`includeThoughts: true`),
         // so reasoning stays on `part.thought` rather than leaking into `part.text`.
-        thinkingConfig: {
-          includeThoughts: true,
-          ...(thinkingLevel ? { thinkingLevel } : {}),
-        },
+        thinkingConfig,
       };
 
       // Built before the request rather than inline, so the wire shape can ride an error.
@@ -560,22 +591,28 @@ export function createGemini({
 
       let stream;
       try {
-        stream = await client.models.generateContentStream({ model, contents, config });
+        stream = await raceWithAbort(
+          client.models.generateContentStream({ model, contents, config }),
+          signal,
+        );
       } catch (err) {
-        // Older or custom Gemini slugs that reject `thinkingLevel` fall back cleanly to
-        // `{ includeThoughts: true }`.
-        if (err?.status === 400 && thinkingLevel) {
+        // Older or custom Gemini slugs that reject `thinkingLevel` or `thinkingBudget`
+        // fall back cleanly to `{ includeThoughts: true }`.
+        if (err?.status === 400 && !signal?.aborted && (thinkingLevel || thinkingBudget !== undefined)) {
           try {
-            stream = await client.models.generateContentStream({
-              model,
-              contents,
-              config: { ...baseConfig, thinkingConfig: { includeThoughts: true } },
-            });
+            stream = await raceWithAbort(
+              client.models.generateContentStream({
+                model,
+                contents,
+                config: { ...baseConfig, thinkingConfig: { includeThoughts: true } },
+              }),
+              signal,
+            );
           } catch (retryErr) {
-            throw annotateMedia(wrapError(retryErr, 'gemini'), media);
+            throw annotateMedia(wrapError(retryErr, 'gemini', { signal }), media);
           }
         } else {
-          throw annotateMedia(wrapError(err, 'gemini'), media);
+          throw annotateMedia(wrapError(err, 'gemini', { signal }), media);
         }
       }
 
@@ -607,7 +644,7 @@ export function createGemini({
           yield tailEv;
         }
       } catch (err) {
-        throw annotateMedia(wrapError(err, 'gemini'), media);
+        throw annotateMedia(wrapError(err, 'gemini', { signal }), media);
       }
 
       if (usage) {

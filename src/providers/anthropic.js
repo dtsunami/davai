@@ -10,29 +10,57 @@
  *    so caching it is the single largest cost lever available
  */
 import Anthropic from '@anthropic-ai/sdk';
-import { videoUnsupported, wrapError } from './base.js';
-import { iterateWithIdleTimeout } from './watchdog.js';
+import { ANTHROPIC_EFFORT, capEffortByThinkBudget, videoUnsupported, wrapError } from './base.js';
+import { iterateWithIdleTimeout, raceWithAbort } from './watchdog.js';
+
+const EFFORT_BUDGET_TOKENS = {
+  low: 2048,
+  medium: 8192,
+  high: 16384,
+  xhigh: 24576,
+  max: 32768,
+};
+
+function isLegacyNoThinkingClaude(modelId) {
+  return /^claude-(?:2|3-5|3-haiku|3-opus|3-sonnet|instant)/i.test(String(modelId || ''));
+}
+
+function usesBudgetThinkingClaude(modelId) {
+  return /^claude-(?:3-7|(?:sonnet|opus|haiku)-4-(?:0|1|5|2025))/i.test(String(modelId || ''));
+}
+
+function resolveClaudeThinkingBudget(thinkBudget, effort, maxTokens) {
+  if (maxTokens < 2048) return null;
+  const want =
+    typeof thinkBudget === 'number' && thinkBudget > 0
+      ? thinkBudget
+      : EFFORT_BUDGET_TOKENS[effort] || 8192;
+  return Math.min(maxTokens - 1024, Math.max(1024, want));
+}
 
 export function createAnthropic({
   apiKey,
   model,
   maxTokens,
   effort,
+  hasEffortOverride = false,
   temperature,
   thinkingVisible,
   streamTimeout,
   liveCfg = undefined,
+  client = new Anthropic({ apiKey, maxRetries: 3, timeout: 10 * 60 * 1000 }),
 }) {
-  const client = new Anthropic({ apiKey, maxRetries: 3, timeout: 10 * 60 * 1000 });
-
   return {
     name: 'anthropic',
     model,
 
     async *send({ system, messages, signal }) {
       const effMaxTokens = liveCfg?.maxTokens ?? maxTokens;
+      const effThinkingVisible = liveCfg?.thinkingVisible ?? thinkingVisible;
+      const rawEffort = hasEffortOverride ? effort : (liveCfg?.effort ?? effort);
       const skipThink = liveCfg?.thinkBudget === 0 || liveCfg?._skipThinkingOnce === true;
-      const params = {
+      const effEffort = skipThink ? 'low' : capEffortByThinkBudget(rawEffort, liveCfg?.thinkBudget);
+      const baseParams = {
         model,
         max_tokens: effMaxTokens,
         // Cache the stable prefix (system prompt + protocol + grounding), and the
@@ -41,71 +69,109 @@ export function createAnthropic({
         messages: withCacheBreakpoints(messages.map(toAnthropicMessage)),
       };
 
-      if (model.startsWith('claude-haiku')) {
-        // Haiku 4.5 predates adaptive thinking and rejects output_config.effort.
+      const params = { ...baseParams };
+      if (model.startsWith('claude-haiku') || isLegacyNoThinkingClaude(model)) {
+        // Haiku 4.5 / Claude 3.5 predate adaptive thinking and reject output_config.effort.
         if (temperature != null) params.temperature = temperature;
+      } else if (usesBudgetThinkingClaude(model)) {
+        if (!skipThink) {
+          const budget = resolveClaudeThinkingBudget(liveCfg?.thinkBudget, effEffort, effMaxTokens);
+          if (budget) params.thinking = { type: 'enabled', budget_tokens: budget };
+        } else if (temperature != null) {
+          params.temperature = temperature;
+        }
       } else if (skipThink) {
         params.output_config = { effort: 'low' };
       } else {
         params.thinking = {
           type: 'adaptive',
-          ...(thinkingVisible ? { display: 'summarized' } : {}),
+          ...(effThinkingVisible ? { display: 'summarized' } : {}),
         };
-        params.output_config = { effort };
-      }
-
-      let stream;
-      try {
-        stream = client.messages.stream(params, { signal });
-      } catch (err) {
-        throw wrapError(err, 'anthropic');
+        if (effEffort) {
+          params.output_config = { effort: ANTHROPIC_EFFORT[effEffort] || 'high' };
+        }
       }
 
       const watchdogOpts = {
         signal,
         ...(streamTimeout != null ? { firstChunkMs: streamTimeout, idleMs: streamTimeout } : {}),
       };
-      try {
-        for await (const event of iterateWithIdleTimeout(stream, watchdogOpts)) {
-          if (event.type === 'content_block_delta') {
-            if (event.delta.type === 'text_delta') {
-              yield { t: 'text', delta: event.delta.text };
-            } else if (event.delta.type === 'thinking_delta') {
-              yield { t: 'thinking', delta: event.delta.thinking };
+
+      // Anthropic's messages.stream() defers the HTTP POST until iteration begins. If a
+      // model rejects `output_config.effort: 'max'`, `thinking.type: 'adaptive'`, or any
+      // thinking parameter with HTTP 400 before streaming a single chunk, degrade cleanly.
+      let activeParams = params;
+      for (let fallback = 0; ; fallback++) {
+        let stream;
+        let sawDelta = false;
+        try {
+          stream = client.messages.stream(activeParams, { signal });
+          for await (const event of iterateWithIdleTimeout(stream, watchdogOpts)) {
+            if (event.type === 'content_block_delta') {
+              if (event.delta.type === 'text_delta') {
+                sawDelta = true;
+                yield { t: 'text', delta: event.delta.text };
+              } else if (event.delta.type === 'thinking_delta') {
+                sawDelta = true;
+                if (effThinkingVisible !== false) {
+                  yield { t: 'thinking', delta: event.delta.thinking };
+                }
+              }
+            } else if (event.type === 'message_delta' && event.usage) {
+              // interim usage; the final message carries the authoritative numbers
             }
-          } else if (event.type === 'message_delta' && event.usage) {
-            // interim usage; the final message carries the authoritative numbers
           }
-        }
 
-        const final = await stream.finalMessage();
-        const input = final.usage.input_tokens || 0;
-        const cacheRead = final.usage.cache_read_input_tokens || 0;
-        const cacheWrite = final.usage.cache_creation_input_tokens || 0;
-        yield {
-          t: 'usage',
-          // Anthropic is already the canonical shape: input_tokens excludes the cache
-          // fields, so `in` is fresh and the total is the sum.
-          in: input,
-          out: final.usage.output_tokens || 0,
-          cacheRead,
-          cacheWrite,
-          contextIn: input + cacheRead + cacheWrite,
-        };
-
-        if (final.stop_reason === 'refusal') {
+          const final = await raceWithAbort(stream.finalMessage(), signal);
+          const input = final.usage.input_tokens || 0;
+          const cacheRead = final.usage.cache_read_input_tokens || 0;
+          const cacheWrite = final.usage.cache_creation_input_tokens || 0;
           yield {
-            t: 'stop',
-            reason: 'refusal',
-            detail:
-              final.stop_details?.explanation ||
-              `declined (${final.stop_details?.category || 'unspecified'})`,
+            t: 'usage',
+            // Anthropic is already the canonical shape: input_tokens excludes the cache
+            // fields, so `in` is fresh and the total is the sum.
+            in: input,
+            out: final.usage.output_tokens || 0,
+            cacheRead,
+            cacheWrite,
+            contextIn: input + cacheRead + cacheWrite,
           };
-        } else {
-          yield { t: 'stop', reason: final.stop_reason || 'end_turn' };
+
+          if (final.stop_reason === 'refusal') {
+            yield {
+              t: 'stop',
+              reason: 'refusal',
+              detail:
+                final.stop_details?.explanation ||
+                `declined (${final.stop_details?.category || 'unspecified'})`,
+            };
+          } else {
+            yield { t: 'stop', reason: final.stop_reason || 'end_turn' };
+          }
+          break;
+        } catch (err) {
+          if (!sawDelta && !signal?.aborted && err?.status === 400 && fallback < 2) {
+            if (activeParams.output_config?.effort === 'max') {
+              activeParams = { ...activeParams, output_config: { effort: 'high' } };
+              continue;
+            }
+            if (activeParams.thinking?.type === 'adaptive' && !skipThink) {
+              const budget = resolveClaudeThinkingBudget(liveCfg?.thinkBudget, effEffort, effMaxTokens);
+              const nextParams = { ...baseParams };
+              if (budget) nextParams.thinking = { type: 'enabled', budget_tokens: budget };
+              activeParams = nextParams;
+              continue;
+            }
+            if (activeParams.thinking || activeParams.output_config) {
+              activeParams = {
+                ...baseParams,
+                ...(temperature != null ? { temperature } : {}),
+              };
+              continue;
+            }
+          }
+          throw wrapError(err, 'anthropic', { signal });
         }
-      } catch (err) {
-        throw wrapError(err, 'anthropic');
       }
     },
 

@@ -25,6 +25,7 @@ import { buildSystemPrompt } from '../agent/prompt.js';
 import { SessionLog, pruneSessions } from './log.js';
 import { findSession, restoreLedger, restoreTxSession } from './resume.js';
 import { drainPendingPrompts } from './promptedit.js';
+import { sendBridgeControl } from '../ui/budgets.js';
 import { checkForks, describeStale, describeUnstamped } from '../agent/promptfork.js';
 import { PromptHistory } from './history.js';
 import { resolveHome } from '../config/env.js';
@@ -177,6 +178,7 @@ export async function createSession(opts = {}) {
   // stays unaware of session wiring. Only ever called from inside run(), long after
   // this returns.
   agent.onPendingPrompts = () => drainPendingPrompts(session);
+  agent.onBridgeControl = (payload) => sendBridgeControl(session, payload);
 
   return session;
 }

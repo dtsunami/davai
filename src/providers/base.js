@@ -52,6 +52,41 @@ export const OPENROUTER_EFFORT = {
   max: 'high',
 };
 
+/**
+ * Anthropic's `output_config.effort` accepts `low | medium | high` (and `max` on Opus 4.6+),
+ * never `xhigh`. Mapping `xhigh -> high` avoids a guaranteed 400; `anthropic.js` also falls
+ * back from `max -> high` if a non-Opus model rejects `max`.
+ */
+export const ANTHROPIC_EFFORT = {
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'high',
+  max: 'max',
+};
+
+const EFFORT_RANK = { low: 1, medium: 2, high: 3, xhigh: 4, max: 5 };
+
+/**
+ * Cap the effective effort level when a numeric `thinkBudget` (> 0) is active, so
+ * providers without an exact token-budget field (OpenAI, Anthropic adaptive, Gemini 3+,
+ * Grok, OpenRouter) dial their server-side reasoning down to match the budget ladder.
+ */
+export function capEffortByThinkBudget(effort, thinkBudget) {
+  if (!effort || thinkBudget == null || typeof thinkBudget !== 'number' || thinkBudget <= 0) {
+    return effort;
+  }
+  const maxAllowed =
+    thinkBudget <= 1024
+      ? 'low'
+      : thinkBudget <= 4096
+        ? 'medium'
+        : thinkBudget <= 16384
+          ? 'high'
+          : 'max';
+  return (EFFORT_RANK[effort] || 3) > EFFORT_RANK[maxAllowed] ? maxAllowed : effort;
+}
+
 export class ProviderError extends Error {
   constructor(message, { status, retryable = false, provider } = {}) {
     super(message);
@@ -263,8 +298,15 @@ function condense(message) {
  * Map a thrown SDK error into a ProviderError with a usable message.
  * Every adapter funnels through this so the REPL shows one consistent shape.
  */
-export function wrapError(err, provider) {
-  if (err?.name === 'AbortError' || err?.message === 'Request was aborted.') {
+export function wrapError(err, provider, { signal } = {}) {
+  if (
+    signal?.aborted ||
+    err?.cancelled ||
+    err?.name === 'AbortError' ||
+    err?.name === 'APIUserAbortError' ||
+    err?.cause?.name === 'AbortError' ||
+    /\b(?:request|operation) was aborted\b/i.test(String(err?.message || ''))
+  ) {
     const e = new ProviderError('cancelled', { provider });
     e.cancelled = true;
     return e;

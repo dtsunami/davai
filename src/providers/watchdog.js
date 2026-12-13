@@ -30,6 +30,34 @@ function makeAbortError() {
   return err;
 }
 
+/**
+ * Race an async operation (e.g. initial stream creation during server-side TTFT) against
+ * an `AbortSignal` so `actNow()`, preemptive `steer()`, and `cancel()` settle immediately
+ * across every provider SDK.
+ *
+ * @template T
+ * @param {Promise<T>|T} promise
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<T>}
+ */
+export function raceWithAbort(promise, signal) {
+  if (!signal) return Promise.resolve(promise);
+  if (signal.aborted) {
+    Promise.resolve(promise).catch(() => {});
+    return Promise.reject(makeAbortError());
+  }
+  let onAbort = null;
+  const abortPromise = new Promise((_, reject) => {
+    onAbort = () => reject(makeAbortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  const guarded = Promise.resolve(promise);
+  guarded.catch(() => {});
+  return Promise.race([guarded, abortPromise]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
+
 function makeStallError(ms, sawChunk) {
   const secs = Math.round(ms / 1000);
   const where = sawChunk

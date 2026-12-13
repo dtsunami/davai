@@ -37,6 +37,7 @@ import {
   promptState,
 } from '../session/promptedit.js';
 import { dropSegment, pinSegment, summarizeSegments, runCompact } from '../context/manage.js';
+import { createProvider } from '../providers/index.js';
 import {
   formatThinkBudget,
   parseOutBudget,
@@ -165,6 +166,7 @@ export function createWebServer({
     if (req.method === 'POST' && url.pathname === '/api/submit') return postSubmit(req, res);
     if (req.method === 'POST' && url.pathname === '/api/approve') return postApprove(req, res);
     if (req.method === 'POST' && url.pathname === '/api/act') return postAct(req, res);
+    if (req.method === 'POST' && url.pathname === '/api/nudge') return postNudge(req, res);
     if (req.method === 'POST' && url.pathname === '/api/budget') return postBudget(req, res);
     if (req.method === 'POST' && url.pathname === '/api/cancel') {
       session.shellController?.abort();
@@ -221,6 +223,9 @@ export function createWebServer({
       model: cfg.model.id,
       contextLimit: cfg.contextLimit,
       effort: cfg.model.effort ? cfg.effort : null,
+      effortSupported: Boolean(cfg.model?.effort),
+      thinkingSupported: Boolean(cfg.model?.thinking),
+      thinkingVisible: cfg.thinkingVisible !== false,
       thinkBudget: cfg.thinkBudget ?? null,
       maxTokens: cfg.maxTokens ?? null,
       maxOutput: cfg.model?.maxOutput ?? 65536,
@@ -794,11 +799,12 @@ export function createWebServer({
       if (err) return json(res, { error: err.message }, 400);
       const text = String(data?.text || '').trim();
       if (!text) return json(res, { error: 'empty' }, 400);
+      const opts = data?.preempt ? { preempt: true } : undefined;
       // Not awaited: a turn runs for minutes and the answer arrives over the event
       // stream. The POST only reports that the request was accepted.
       // A transcript line, not an 'error' event: this is the dispatcher refusing, not the
       // agent failing, and the transcript channel is the one both views already render.
-      Promise.resolve(submit(text)).catch((e) =>
+      Promise.resolve(opts ? submit(text, opts) : submit(text)).catch((e) =>
         bus.publish('transcript', { type: 'error', message: e.message, origin: 'web' }),
       );
       json(res, { ok: true });
@@ -835,11 +841,41 @@ export function createWebServer({
     });
   }
 
+  function postNudge(req, res) {
+    body(req, (err, data) => {
+      if (err) return json(res, { error: err.message }, 400);
+      const note = String(data?.note || '').trim();
+      const preempt = Boolean(data?.preempt);
+      if (session.agent?.busy) {
+        const r =
+          typeof session.agent.nudge === 'function'
+            ? session.agent.nudge(note, { preempt })
+            : session.agent.actNow(note);
+        if (r?.ok) {
+          bus.publish('transcript', {
+            type: 'notice',
+            message: `nudging model (${r.mode})${note ? `: ${note}` : ''}`,
+            origin: 'web',
+          });
+        }
+        return json(res, r || { ok: false, mode: 'idle' });
+      }
+      const prompt =
+        note ||
+        'Continue from where you left off: emit the next da_ops batch to make progress, or state plainly that the work is complete.';
+      Promise.resolve(submit(prompt)).catch((e) =>
+        bus.publish('transcript', { type: 'error', message: e.message, origin: 'web' }),
+      );
+      return json(res, { ok: true, mode: 'continue-idle', nudged: true });
+    });
+  }
+
   function postBudget(req, res) {
     body(req, (err, data) => {
       if (err) return json(res, { error: err.message }, 400);
       const { cfg, agent } = session;
       const modelCap = cfg.model?.maxOutput || 65536;
+      let providerDirty = false;
 
       if (data?.step) {
         const delta = data.step.dir === 'down' ? -1 : 1;
@@ -863,6 +899,30 @@ export function createWebServer({
           }
           cfg.maxTokens = parsedOut;
         }
+        if (data?.effort !== undefined) {
+          const eff = String(data.effort || '').trim().toLowerCase();
+          if (!EFFORTS.includes(eff)) {
+            return json(res, { error: `invalid effort "${data.effort}"` }, 400);
+          }
+          cfg.effort = eff;
+          providerDirty = true;
+        }
+        if (data?.thinkingVisible !== undefined) {
+          const wantVisible = Boolean(data.thinkingVisible);
+          if (cfg.provider === 'gemini' && !wantVisible) {
+            return json(
+              res,
+              { error: 'Gemini requires thinking enabled so thoughts stay out of the text channel.' },
+              400,
+            );
+          }
+          cfg.thinkingVisible = wantVisible;
+          providerDirty = true;
+        }
+      }
+
+      if (providerDirty && agent && cfg.keys?.[cfg.provider]) {
+        agent.provider = createProvider(cfg);
       }
 
       const bridgeRes = sendBridgeControl(session, {
@@ -870,14 +930,25 @@ export function createWebServer({
         thinkBudget: cfg.thinkBudget ?? null,
         maxTokens: cfg.maxTokens,
       });
-      if (
-        !bridgeRes?.handledInStream &&
-        agent?.busy &&
-        agent.inThinkingPhase &&
-        typeof cfg.thinkBudget === 'number' &&
-        Math.ceil((bus.state?.thinking?.length || 0) / 3.8) >= Math.max(1, cfg.thinkBudget)
-      ) {
-        agent.actNow('');
+      if (!session.bridgeLink && !bridgeRes?.handledInStream) {
+        const maybeCut = () => {
+          const estToks = Math.ceil((bus.state?.thinking?.length || 0) / 3.8);
+          if (
+            agent?.busy &&
+            agent.inThinkingPhase &&
+            typeof cfg.thinkBudget === 'number' &&
+            (cfg.thinkBudget === 0 || estToks >= cfg.thinkBudget)
+          ) {
+            agent.actNow('');
+          }
+        };
+        if (bridgeRes?.verifyPromise) {
+          bridgeRes.verifyPromise.then((r) => {
+            if (!r?.handledInStream) maybeCut();
+          });
+        } else if (!bridgeRes?.asyncHttp) {
+          maybeCut();
+        }
       }
       bus.publish('session-changed', null);
       json(res, {
@@ -885,6 +956,8 @@ export function createWebServer({
         thinkBudget: cfg.thinkBudget ?? null,
         thinkLabel: formatThinkBudget(cfg.thinkBudget),
         maxTokens: cfg.maxTokens ?? null,
+        effort: cfg.model?.effort ? cfg.effort : null,
+        thinkingVisible: cfg.thinkingVisible !== false,
       });
     });
   }

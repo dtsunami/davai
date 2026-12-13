@@ -24,7 +24,18 @@ export function parseThinkBudget(raw) {
     return raw <= 0 ? 0 : Math.max(64, Math.trunc(raw));
   }
   const s = String(raw).trim().toLowerCase();
-  if (!s || s === 'auto' || s === 'max' || s === 'inf' || s === 'unlimited' || s === 'default') {
+  if (
+    !s ||
+    s === 'auto' ||
+    s === 'on' ||
+    s === 'true' ||
+    s === 'enable' ||
+    s === 'enabled' ||
+    s === 'max' ||
+    s === 'inf' ||
+    s === 'unlimited' ||
+    s === 'default'
+  ) {
     return null;
   }
   if (s === '0' || s === 'off' || s === 'none' || s === 'false' || s === 'skip') {
@@ -104,11 +115,14 @@ export function sendBridgeControl(session, payload) {
     }
   }
   const base = String(session.cfg?.baseURL || '').trim();
-  if (/^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+/i.test(base)) {
+  if (
+    /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+/i.test(base) &&
+    session._controlEndpointUnsupported !== base
+  ) {
     const root = base.replace(/\/+$/, '');
     const url = root.endsWith('/v1') ? `${root}/control` : `${root}/v1/control`;
     const apiKey = session.cfg?.keys?.[session.cfg?.provider] || 'baffle-local';
-    fetch(url, {
+    const verifyPromise = fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -116,8 +130,21 @@ export function sendBridgeControl(session, payload) {
       },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(1500),
-    }).catch(() => {});
-    return { ok: true, asyncHttp: true };
+    })
+      .then(async (res) => {
+        if (res.status === 404 || res.status === 405 || res.status === 501) {
+          session._controlEndpointUnsupported = base;
+          return { ok: false, handledInStream: false };
+        }
+        if (!res.ok) return { ok: false, handledInStream: false };
+        const data = await res.json().catch(() => ({}));
+        return {
+          ok: data?.ok !== false,
+          handledInStream: data?.handledInStream !== false && data?.ok !== false,
+        };
+      })
+      .catch(() => ({ ok: false, handledInStream: false }));
+    return { ok: true, asyncHttp: true, verifyPromise };
   }
   return { ok: false, handledInStream: false };
 }

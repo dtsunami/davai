@@ -21,9 +21,10 @@ const HELP = `Commands
   sh <cmd>            run a shell command; output is added to context (sudo asks for a password)
   tx <code>           run JS in the CoW tx REPL (queues for next turn boundary if busy)
   /tx [on|off|code]   toggle LLM Code Mode, open the tx REPL pane, or run/inspect tx
-  /think [off|2k|auto] set or inspect thinking token budget (also mouse wheel / alt+↑↓)
+  /think [off|2k|auto|show|hide] set thinking budget or toggle stream display (wheel / alt+↑↓)
   /budget [thk] [out] set thinking & max output budgets live (shift+wheel adjusts out)
-  /act [steer note]   stop thinking & act immediately on KV cache (also ctrl+o / alt+a / middle-click)
+  /act [steer note]   stop thinking & act immediately (also ctrl+o / alt+a / middle-click)
+  /nudge [note]       nudge the model to act or continue (works mid-turn or when idle)
   /model [id|query]   model and settings pane (--save to remember it for next time)
   /bridge             embedded Baffle E2EE Modal GPU telemetry & worker logs (also ctrl+b)
   /tps                token/s and time-to-first-token, per turn and per model (also ctrl+t)
@@ -1214,6 +1215,26 @@ export async function handleCommand(text, deps) {
       return { handled: true };
     }
 
+    case 'nudge': {
+      if (session.agent?.busy) {
+        const res =
+          typeof session.agent.nudge === 'function'
+            ? session.agent.nudge(arg)
+            : { ok: session.agent.steer(arg || 'Continue and emit da_ops or conclude.'), mode: 'queued-step' };
+        push({
+          type: 'notice',
+          message: res.ok
+            ? `nudged model (${res.mode})${arg ? `: ${arg}` : ''}`
+            : 'could not nudge running turn',
+        });
+        return { handled: true };
+      }
+      const prompt =
+        arg.trim() ||
+        'Continue from where you left off: emit the next da_ops batch to make progress, or state plainly that the work is complete.';
+      return { handled: false, input: prompt };
+    }
+
     case 'think':
     case 'budget': {
       const {
@@ -1227,10 +1248,33 @@ export async function handleCommand(text, deps) {
         push({
           type: 'info',
           text: [
-            `Budgets`,
+            `Thinking & Output Controls`,
+            `  think display  ${cfg.thinkingVisible !== false ? 'visible' : 'hidden'}  (/think show | hide)`,
             `  think budget   ${formatThinkBudget(cfg.thinkBudget)}  (mouse wheel or alt+↑/↓; /think off | 512 | 2k | 8k | auto)`,
+            `  effort         ${cfg.effort}  (/model settings or --effort low|medium|high|xhigh|max)`,
             `  output budget  ${formatTokens(cfg.maxTokens)} / ${formatTokens(cfg.model?.maxOutput || 65536)}  (shift+wheel or alt+shift+↑/↓; /budget <think> <out>)`,
           ].join('\n'),
+        });
+        return { handled: true };
+      }
+      if (cmd === 'think' && /^(?:show|visible|hide|hidden|quiet)$/i.test(parts[0])) {
+        const wantVisible = /^(?:show|visible)$/i.test(parts[0]);
+        if (cfg.provider === 'gemini' && !wantVisible) {
+          push({
+            type: 'warning',
+            message: 'Gemini requires structured thinking enabled so thoughts do not leak into the text channel.',
+          });
+          return { handled: true };
+        }
+        cfg.thinkingVisible = wantVisible;
+        if (agent && cfg.keys?.[cfg.provider]) {
+          const { createProvider } = await import('../providers/index.js');
+          agent.provider = createProvider(cfg);
+        }
+        refresh();
+        push({
+          type: 'notice',
+          message: `thinking stream → ${wantVisible ? 'visible' : 'hidden'}`,
         });
         return { handled: true };
       }
@@ -1238,7 +1282,7 @@ export async function handleCommand(text, deps) {
       if (nextThink === undefined) {
         push({
           type: 'warning',
-          message: `invalid thinking budget "${parts[0]}" — expected off, auto, or token count like 512, 2k, 8k`,
+          message: `invalid thinking budget "${parts[0]}" — expected off, auto, show, hide, or token count like 512, 2k, 8k`,
         });
         return { handled: true };
       }
@@ -1251,11 +1295,20 @@ export async function handleCommand(text, deps) {
         }
         cfg.maxTokens = nextOut;
       }
-      sendBridgeControl(session, {
+      const bridgeRes = sendBridgeControl(session, {
         action: 'set_budgets',
         thinkBudget: cfg.thinkBudget,
         maxTokens: cfg.maxTokens,
       });
+      if (
+        !session.bridgeLink &&
+        !bridgeRes?.handledInStream &&
+        agent?.busy &&
+        agent.inThinkingPhase &&
+        cfg.thinkBudget === 0
+      ) {
+        agent.actNow('');
+      }
       refresh();
       push({
         type: 'notice',
@@ -1274,6 +1327,7 @@ export async function handleCommand(text, deps) {
         `  provider       ${cfg.provider}${origin(cfg, 'DAVAI_PROVIDER')}`,
         `  model          ${cfg.model.id}${origin(cfg, 'DAVAI_MODEL')}${cfg.model.unverified ? ' (unverified — not in the local registry)' : ''}`,
         `  context limit  ${formatTokens(cfg.contextLimit)}`,
+        `  thinking       ${cfg.thinkingVisible !== false ? 'visible' : 'hidden'}${origin(cfg, 'DAVAI_THINKING')}`,
         `  think budget   ${formatThinkBudget(cfg.thinkBudget)}`,
         `  max output     ${formatTokens(cfg.maxTokens)}`,
         `  effort         ${cfg.effort}`,

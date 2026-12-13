@@ -156,16 +156,115 @@ details.entry.error > summary { color: var(--red); }
 #transcript.hide-note [data-kind="note"],
 #transcript.hide-err [data-kind="err"] { display: none; }
 
-.thinking-bar {
+/* Follow button & floating jump-to-live pill */
+.follow-chip[aria-pressed="true"] {
+  color: var(--cyan);
+  border-color: var(--cyan);
+}
+.follow-chip.live-follow[aria-pressed="true"] {
+  color: var(--green);
+  border-color: var(--green);
+}
+.follow-pill {
+  position: absolute;
+  bottom: 14px;
+  right: 18px;
+  z-index: 8;
+  background: var(--panel);
+  color: var(--cyan);
+  border: 1px solid var(--cyan);
+  border-radius: 999px;
+  padding: 5px 14px;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+}
+.follow-pill.active-stream {
+  color: var(--green);
+  border-color: var(--green);
+}
+
+/* Thinking & output controls popover */
+.think-pop {
+  right: 90px;
+  width: min(460px, calc(100vw - 16px));
+}
+.think-pop .pop-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 4px;
+  margin-bottom: 10px;
+}
+.tp-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.tp-row:last-child { margin-bottom: 0; }
+.tp-label { font-size: 11px; }
+.tp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tp-chips .chip {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+/* Live stream control bar (thinking, deliberating, streaming, ops) */
+.thinking-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 4px 0 6px;
+  padding: 5px 8px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
   color: var(--mag);
 }
-.thinking-bar #act-now {
+.phase-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--mag);
+  flex: 0 0 auto;
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
+.phase-dot.streaming { background: var(--green); }
+.phase-dot.ops { background: var(--cyan); }
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.82); }
+}
+.thinking-gauge {
+  width: 56px;
+  height: 5px;
+  background: var(--line);
+  border-radius: 3px;
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+.thinking-gauge > i {
+  display: block;
+  height: 100%;
+  width: 0%;
+  background: var(--mag);
+  transition: width 80ms linear;
+}
+.thinking-gauge > i.warn { background: var(--yellow); }
+.thinking-gauge > i.hot { background: var(--red); }
+.thinking-bar .act-chip {
   color: var(--mag);
   border-color: var(--mag);
+}
+.thinking-bar .nudge-chip {
+  color: var(--cyan);
+  border-color: var(--cyan);
 }
 .thinking {
   border: 1px solid var(--line);
@@ -174,12 +273,22 @@ details.entry.error > summary { color: var(--red); }
   padding: 8px 10px;
   color: var(--dim);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   margin-bottom: 10px;
   max-height: 30vh;
   overflow-y: auto;
 }
+.thinking.expanded {
+  max-height: 70vh;
+}
 .thinking::before { content: "thinking"; display: block; color: var(--mag); margin-bottom: 4px; }
-.live { white-space: pre-wrap; overflow-wrap: anywhere; }
+.live {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-left: 2px solid var(--green);
+  padding-left: 10px;
+  margin-bottom: 6px;
+}
 .status { color: var(--dim); margin-top: 8px; }
 .status::before { content: "● "; color: var(--cyan); }
 
@@ -628,6 +737,13 @@ button {
 }
 button.ok { background: var(--green); color: var(--bg); }
 button.no { background: var(--red); color: var(--bg); }
+button.warn-btn { background: var(--yellow); color: var(--bg); }
+button.subtle {
+  background: transparent;
+  color: var(--cyan);
+  border: 1px solid var(--line);
+}
+button.subtle:hover { border-color: var(--cyan); }
 button:disabled { opacity: 0.4; cursor: default; }
 
 .queue { color: var(--yellow); padding: 0 2px 6px; }

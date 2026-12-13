@@ -249,3 +249,28 @@ describe('streaming deltas are painted per frame, not per token', () => {
     expect(block[0]).toMatch(/flushPaint\(\)/);
   });
 });
+
+describe('live follow button and thinking/interrupt/nudge streaming controls', () => {
+  it('exposes the follow toggle, floating follow pill, thinking popover, act-now, nudge, and interrupt controls', () => {
+    for (const id of [
+      'follow-btn',
+      'follow-pill',
+      'think-pop',
+      'tp-vis',
+      'tp-think-steps',
+      'tp-efforts',
+      'tp-out-steps',
+      'act-now',
+      'nudge-now',
+      'interrupt-now',
+      'nudge-btn',
+      'interrupt-steer',
+    ]) {
+      expect(html, `missing #${id} in index.html`).toContain(`id="${id}"`);
+    }
+    expect(client).toMatch(/function toggleFollow\(\)/);
+    expect(client).toMatch(/function triggerActNow\(\)/);
+    expect(client).toMatch(/function triggerNudge\(/);
+    expect(client).toMatch(/\/api\/nudge/);
+  });
+});
