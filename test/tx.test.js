@@ -139,6 +139,35 @@ describe('tx Copy-on-Write execution, sandbox, and rollback', () => {
     expect(formatted).toContain('src/one.js');
     expect(formatted).toContain('src/two.js');
     expect(formatted).toContain('"occurrences": 3');
+
+    // Fluent chaining on `fileset(...).replaceAll(...).replaceAll(...)` + top-level `readAll(...)`
+    const chained = await run([
+      {
+        op: 'tx',
+        description: 'chain two replaceAll calls and summarize via top-level readAll',
+        code: `
+          const res = fileset("src/**/*.js")
+            .replaceAll("newHelper", "finalHelper")
+            .replaceAll("untouched = true", "untouched = false");
+          const allEntries = readAll("src");
+          return {
+            res,
+            touched: res.paths(),
+            count: allEntries.length,
+            finalFiles: allEntries.filter((e) => e.content.includes("finalHelper")).map((e) => e.path),
+          };
+        `,
+      },
+    ]);
+    expect(chained.status).toBe('ok');
+    expect(read('src/one.js')).toContain('finalHelper');
+    expect(read('src/two.js')).toContain('finalHelper(2)');
+    expect(read('src/three.js')).toContain('untouched = false');
+    const parsedChain = JSON.parse(chained.results[0].result.output);
+    expect(parsedChain.res).toEqual({ files: 3, occurrences: 4 });
+    expect(parsedChain.touched).toEqual(['src/one.js', 'src/two.js', 'src/three.js']);
+    expect(parsedChain.count).toBe(3);
+    expect(parsedChain.finalFiles).toEqual(['src/one.js', 'src/two.js']);
   });
 
   it('supports RegExp literals inside the VM context across realms', async () => {

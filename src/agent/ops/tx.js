@@ -541,22 +541,44 @@ export class StagedFS {
       map: (fn) => paths.map((p) => fn(p, this.read(p))),
       readAll: () => paths.map((p) => ({ path: p, content: this.read(p) })),
       replace: (oldOrEdits, replacement, opts = {}) => {
-        let count = 0;
-        const touched = [];
-        for (const p of paths) {
-          const n = this.replace(p, oldOrEdits, replacement, opts);
-          count += n;
-          if (n > 0) touched.push(p);
-        }
-        const out = { files: paths.length, occurrences: count };
-        Object.defineProperty(out, 'paths', { value: () => [...touched], enumerable: false });
-        return out;
+        return runReplace(paths, oldOrEdits, replacement, opts, false);
       },
       replaceAll: (oldOrPattern, replacement, opts = {}) => {
-        let filesChanged = 0;
-        let occurrences = 0;
-        const touched = [];
-        for (const p of paths) {
+        return runReplace(paths, oldOrPattern, replacement, opts, true);
+      },
+    });
+
+    const attachFluent = (out, scopePaths, touchedSet, totalOccurrences) => {
+      const define = (name, fn) =>
+        Object.defineProperty(out, name, { value: fn, enumerable: false, configurable: true });
+      define('paths', () => [...touchedSet]);
+      define('containing', (needle, opts) => wrap(scopePaths).containing(needle, opts));
+      define('filter', (fn) => wrap(scopePaths).filter(fn));
+      define('map', (fn) => wrap(scopePaths).map(fn));
+      define('readAll', () => wrap(scopePaths).readAll());
+      define('replace', (old2, new2, opts2 = {}) =>
+        runReplace(scopePaths, old2, new2, opts2, false, touchedSet, totalOccurrences),
+      );
+      define('replaceAll', (old2, new2, opts2 = {}) =>
+        runReplace(scopePaths, old2, new2, opts2, true, touchedSet, totalOccurrences),
+      );
+      return out;
+    };
+
+    const runReplace = (
+      scopePaths,
+      oldOrPattern,
+      replacement,
+      opts = {},
+      isAll = false,
+      priorTouched = null,
+      priorOccurrences = 0,
+    ) => {
+      const touchedSet = new Set(priorTouched || []);
+      let stepFiles = 0;
+      let occurrences = priorOccurrences;
+      for (const p of scopePaths) {
+        if (isAll) {
           const text = this.read(p);
           const matches = isRe(oldOrPattern)
             ? new RegExp(oldOrPattern.source, oldOrPattern.flags.replace('g', '')).test(text)
@@ -565,16 +587,41 @@ export class StagedFS {
               : text.includes(String(oldOrPattern));
           if (!matches) continue;
           occurrences += this.replace(p, oldOrPattern, replacement, { ...opts, all: true });
-          filesChanged++;
-          touched.push(p);
+          stepFiles++;
+          touchedSet.add(p);
+        } else {
+          const n = this.replace(p, oldOrPattern, replacement, opts);
+          occurrences += n;
+          if (n > 0) touchedSet.add(p);
         }
-        const out = { files: filesChanged, occurrences };
-        Object.defineProperty(out, 'paths', { value: () => [...touched], enumerable: false });
-        return out;
-      },
-    });
+      }
+      const filesCount = priorTouched ? touchedSet.size : isAll ? stepFiles : scopePaths.length;
+      const out = { files: filesCount, occurrences };
+      return attachFluent(out, scopePaths, touchedSet, occurrences);
+    };
 
     return wrap(initial);
+  }
+
+  readAll(patternOrPaths = '**/*', root = '.') {
+    if (Array.isArray(patternOrPaths)) {
+      return this.fileset(patternOrPaths, root).readAll();
+    }
+    const pat = String(patternOrPaths ?? '**/*').trim() || '**/*';
+    if (pat === '.' || pat === './') {
+      return this.fileset('**/*', root).readAll();
+    }
+    if (!/[*?[\]{}]/.test(pat)) {
+      const abs = this.sandbox.resolveForRead(String(pat));
+      if (this.#isDirOnDisk(abs)) {
+        return this.fileset('**/*', pat).readAll();
+      }
+      if (this.#existsRead(abs)) {
+        return this.fileset([pat], root).readAll();
+      }
+      return this.fileset('**/*', pat).readAll();
+    }
+    return this.fileset(pat, root).readAll();
   }
 }
 
@@ -621,6 +668,7 @@ export function evaluateTx(op, ctx) {
   const sandboxGlobals = {
     read: (p, lines) => staged.read(p, lines),
     readLines: (p, lines) => staged.read(p, lines).split(/\r?\n/),
+    readAll: (patternOrPaths, root) => staged.readAll(patternOrPaths, root),
     exists: (p) => staged.exists(p),
     list: (p) => staged.list(p),
     glob: (pattern, root) => staged.glob(pattern, root),
