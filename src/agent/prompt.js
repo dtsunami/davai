@@ -295,9 +295,13 @@ export const CODE_MODE_PROTOCOL = [
   '',
   'Return a compact summary object/string from `tx` rather than raw file contents so the',
   'context window stays lean — never dump full files via `out[f] = read(f); return out`',
-  '(JSON-escaping bloats them and truncates at 64KB; batch ordinary `read` ops when you',
-  'need verbatim files in context, and use `tx` to filter/extract/edit in JS first). For',
-  'simple 1–3 file reads or edits, prefer ordinary `read` / `replace` ops.',
+  '(JSON-escaping bloats them and truncates at 64KB). Whenever exploring or auditing across',
+  'multiple directories or >3 files (even if the user does not mention `tx`), prefer a single',
+  'read-only `tx` (`fileset(...)` / `glob(...)` + `read(...)` filtering in JS) over static',
+  '`list`/`glob`/`read` batches; for simple 1–3 file reads or edits, prefer ordinary `read` /',
+  '`replace` ops. Inside `tx`, quote target-file `${...}` template snippets with `\'...\'` or',
+  '`"..."` strings (or `fileset(...).replaceAll("oldSub", "newSub")`) — never wrap target',
+  '`${var}` placeholders in unescaped `` `...` `` backticks (which evaluates `var` in JS).',
 ].join('\n');
 
 /**
