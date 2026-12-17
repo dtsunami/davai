@@ -21,9 +21,9 @@ const HELP = `Commands
   sh <cmd>            run a shell command; output is added to context (sudo asks for a password)
   tx <code>           run JS in the CoW tx REPL (queues for next turn boundary if busy)
   /tx [on|off|code]   toggle LLM Code Mode, open the tx REPL pane, or run/inspect tx
-  /think [off|2k|auto|show|hide] set thinking budget or toggle stream display (wheel / alt+↑↓)
-  /budget [thk] [out] set thinking & max output budgets live (shift+wheel adjusts out)
-  /act [steer note]   stop thinking & act immediately (also ctrl+o / alt+a / middle-click)
+  /think [off|2k|auto|show|hide]  set thinking budget or toggle display (alt+-/= or alt+↑↓)
+  /budget [thk] [out] set thinking & max output budgets live (alt+,/. adjusts out)
+  /act [steer note]   stop thinking & act immediately (also ctrl+o / alt+a)
   /nudge [note]       nudge the model to act or continue (works mid-turn or when idle)
   /model [id|query]   model and settings pane (--save to remember it for next time)
   /bridge             embedded Baffle E2EE Modal GPU telemetry & worker logs (also ctrl+b)
@@ -56,7 +56,8 @@ Keys
   ctrl+w, alt+d       kill word backward / forward (ctrl+k / ctrl+u kill line, ctrl+y yank)
   ctrl+r              reverse incremental history search
   tab / shift+tab     complete & cycle commands, subcommands, scripts, and paths
-  ctrl+o, alt+a       act now (cut <think>, works in VS Code) · wheel / alt+↑↓ step budgets
+  ctrl+o, alt+a       act now (cut <think>, works in VS Code)
+  alt+-/=, alt+↑/↓    step thinking budget (alt+,/. or alt+shift+↑/↓ steps output budget)
   ctrl+s / ctrl+x     toggle shell mode / Code Mode tx REPL
   ctrl+t / ctrl+g     throughput pane / context pane
   shift+enter         newline instead of submit
@@ -1250,9 +1251,9 @@ export async function handleCommand(text, deps) {
           text: [
             `Thinking & Output Controls`,
             `  think display  ${cfg.thinkingVisible !== false ? 'visible' : 'hidden'}  (/think show | hide)`,
-            `  think budget   ${formatThinkBudget(cfg.thinkBudget)}  (mouse wheel or alt+↑/↓; /think off | 512 | 2k | 8k | auto)`,
+            `  think budget   ${formatThinkBudget(cfg.thinkBudget)}  (alt+-/=, alt+↑/↓, or DAVAI_MOUSE=1 alt/shift+wheel; /think off | 512 | 2k | 8k | auto)`,
             `  effort         ${cfg.effort}  (/model settings or --effort low|medium|high|xhigh|max)`,
-            `  output budget  ${formatTokens(cfg.maxTokens)} / ${formatTokens(cfg.model?.maxOutput || 65536)}  (shift+wheel or alt+shift+↑/↓; /budget <think> <out>)`,
+            `  output budget  ${formatTokens(cfg.maxTokens)} / ${formatTokens(cfg.model?.maxOutput || 65536)}  (alt+,/. or alt+shift+↑/↓; /budget <think> <out>)`,
           ].join('\n'),
         });
         return { handled: true };

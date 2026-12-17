@@ -463,19 +463,28 @@ export function App({ session, initialInput }) {
     };
   }, [agent, cfg.maxTokens, cfg.thinkBudget, session]);
 
-  // Enable SGR mouse wheel tracking (`\x1b[?1000h\x1b[?1006h`) while a turn is active so rolling
-  // the wheel adjusts `think` / `out` budgets on the fly, then release it when idle so normal
-  // terminal scrollback works naturally without holding Shift!
-  const wheelAlways = Boolean(process.env.DAVAI_WHEEL_ALWAYS && !/^(?:0|false|off)$/i.test(process.env.DAVAI_WHEEL_ALWAYS));
+  // Terminal SGR mouse capture (`\x1b[?1000h\x1b[?1006h`) traps all wheel events at the
+  // terminal emulator level and blocks native console scrollback / VS Code scrolling, so it
+  // is opt-in (`DAVAI_MOUSE=1` while busy, or `DAVAI_WHEEL_ALWAYS=1` continuously). Even when
+  // opted in, `editor.js` requires a modifier (`Alt+Wheel` / `Shift+Wheel`) to step budgets.
+  const wheelAlways = Boolean(
+    process.env.DAVAI_WHEEL_ALWAYS && !/^(?:0|false|off)$/i.test(process.env.DAVAI_WHEEL_ALWAYS),
+  );
+  const mouseEnv = process.env.DAVAI_MOUSE;
+  const mouseEnabled =
+    wheelAlways ||
+    (mouseEnv !== undefined
+      ? !/^(?:0|false|off)$/i.test(mouseEnv.trim()) && Boolean(mouseEnv.trim())
+      : Boolean(cfg.mouse));
   useEffect(() => {
-    if (!stdout?.isTTY || typeof stdout.write !== 'function') return undefined;
+    if (!mouseEnabled || !stdout?.isTTY || typeof stdout.write !== 'function') return undefined;
     const enableMouse = !approval && !pane && (busy || wheelAlways);
     if (!enableMouse) return undefined;
     stdout.write('\x1b[?1000h\x1b[?1006h');
     return () => {
       stdout.write('\x1b[?1000l\x1b[?1006l');
     };
-  }, [approval, busy, pane, stdout, wheelAlways]);
+  }, [approval, busy, mouseEnabled, pane, stdout, wheelAlways]);
 
   const handleBudgetStep = useCallback(
     ({ target = 'think', dir = 'up' }) => {
@@ -654,8 +663,8 @@ export function App({ session, initialInput }) {
               (
               {busy
                 ? thinking || agent.inThinkingPhase
-                  ? 'ctrl+o act now, type to steer, wheel think±, esc cancel'
-                  : 'type to steer (! interrupt), shift+wheel out±, esc cancel'
+                  ? 'ctrl+o act now, type to steer, alt+-/= think±, esc cancel'
+                  : 'type to steer (! interrupt), alt+,/. out±, esc cancel'
                 : 'esc to cancel'}
               )
             </Text>

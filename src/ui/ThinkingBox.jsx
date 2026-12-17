@@ -48,7 +48,7 @@ export function ThinkingBox({ text, width, thoughtChars = 0, thinkBudget = null,
         </Text>
         {!compact ? (
           <Text color={colors.dim}>
-            {'  '}[ctrl+o / alt+a act now {glyphs.bullet} wheel/alt+↑↓ think± {glyphs.bullet} enter steer-now]
+            {'  '}[ctrl+o / alt+a act now {glyphs.bullet} alt+-/= think± {glyphs.bullet} enter steer-now]
           </Text>
         ) : (
           <Text color={colors.dim}> [ctrl+o act]</Text>

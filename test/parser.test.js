@@ -378,4 +378,30 @@ describe('extract', () => {
     expect(out.ops[0].op).toBe('tx');
     expect(out.ops[0].code).toContain('--davai:end--');
   });
+
+  it('recovers XML-wrapped <da_ops>...</da_ops> blocks emitted when vendor XML tool tags bleed', () => {
+    const xmlTurn = [
+      'Inspecting `src/totp.js` (not `<da_ops>` inline).',
+      '<da_ops>',
+      '{"ops": [',
+      '  {"op": "read", "path": "src/totp.js", "lines": [1, 9]},',
+      '  {"op": "replace", "path": "src/totp.js", "old": "@1", "new": "@2"}',
+      ']}',
+      '--davai:1--',
+      'const step = 1;',
+      '--davai:end--',
+      '--davai:2--',
+      'const step = 2; // </da_ops> inside payload is preserved',
+      '--davai:end--',
+      '</da_ops>',
+    ].join('\n');
+
+    const out = extract(xmlTurn);
+    expect(out.parseError).toBeNull();
+    expect(out.recovered).toContain('xml ops wrapper');
+    expect(out.ops).toEqual([
+      { op: 'read', path: 'src/totp.js', lines: [1, 9] },
+      { op: 'replace', path: 'src/totp.js', old: 'const step = 1;', new: 'const step = 2; // </da_ops> inside payload is preserved' },
+    ]);
+  });
 });

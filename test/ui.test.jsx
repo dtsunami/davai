@@ -1220,8 +1220,57 @@ describe('tx Code Mode TUI rendering regressions (blenderbot session 2531b2cee2)
     app.unmount();
   });
 
-  it('adjusts thinking & output budgets via SGR mouse wheel / Alt+arrows, triggers Act Now on Ctrl+F, and releases mouse mode in panes', async () => {
+  it('leaves terminal mouse capture disabled by default and adjusts budgets via Alt+-/=, Alt+,/., and Alt+arrows', async () => {
+    session.cfg.maxTokens = 65536;
+    session.cfg.thinkBudget = null;
+    session.agent.busy = true;
+    session.agent.inThinkingPhase = true;
+
+    const stdout = fakeStdout(120);
+    const stdin = fakeStdin();
+
+    const app = render(<App session={session} />, {
+      stdout,
+      stdin,
+      exitOnCtrlC: false,
+      patchConsole: false,
+    });
+    await flush();
+
+    session.agent.emit('turn-start');
+    session.agent.emit('thinking', 'Checking console scrollback safety...');
+    await waitForText(stdout, 'Checking console scrollback');
+    // Default (`cfg.mouse` false): must NOT trap terminal wheel/scrollback via `?1000h`!
+    expect(stdout.frames.join('')).not.toContain('\x1b[?1000h');
+
+    // Alt+- (`\x1b-`) steps `thinkBudget` down: `auto` -> `4096`, then `2048`
+    stdin.write('\x1b-');
+    await flush();
+    expect(session.cfg.thinkBudget).toBe(4096);
+    stdin.write('\x1b-');
+    await flush();
+    expect(session.cfg.thinkBudget).toBe(2048);
+
+    // Alt+= (`\x1b=`) steps `thinkBudget` back up: `2048` -> `4096`
+    stdin.write('\x1b=');
+    await flush();
+    expect(session.cfg.thinkBudget).toBe(4096);
+
+    // Alt+, (`\x1b,`) and Alt+. (`\x1b.`) step `maxTokens` down and up cleanly
+    stdin.write('\x1b,');
+    await flush();
+    expect(session.cfg.maxTokens).toBe(32768);
+    await waitForText(stdout, 'out:32.8k');
+    stdin.write('\x1b.');
+    await flush();
+    expect(session.cfg.maxTokens).toBe(65536);
+
+    app.unmount();
+  });
+
+  it('adjusts thinking & output budgets via modifier+wheel when DAVAI_MOUSE is opted in, ignores bare wheel, and releases mouse mode in panes', async () => {
     const bridgeControls = [];
+    session.cfg.mouse = true;
     session.cfg.maxTokens = 65536;
     session.cfg.thinkBudget = null;
     session.bridgeLink = {
@@ -1265,14 +1314,19 @@ describe('tx Code Mode TUI rendering regressions (blenderbot session 2531b2cee2)
     expect(lastRender(stdout)).toContain('out:65.5k');
     expect(stdout.frames.join('')).toContain('\x1b[?1000h\x1b[?1006h');
 
-    // Roll SGR mouse wheel DOWN once (`\x1b[<65;40;10M`): `auto` -> `4k` (`4096`)
+    // Bare SGR mouse wheel DOWN (`\x1b[<65;40;10M`) is ignored so accidental scrolls never mutate budgets
     stdin.write('\x1b[<65;40;10M');
+    await flush();
+    expect(session.cfg.thinkBudget).toBeNull();
+
+    // Shift + SGR mouse wheel DOWN (`btn = 65 | 4 = 69`): `auto` -> `4k` (`4096`)
+    stdin.write('\x1b[<69;40;10M');
     await flush();
     expect(session.cfg.thinkBudget).toBe(4096);
     await waitForText(stdout, 'think:4.1k');
 
-    // Roll SGR mouse wheel DOWN again: `4096` -> `2048` (`2.0k`)
-    stdin.write('\x1b[<65;40;10M');
+    // Alt + SGR mouse wheel DOWN (`btn = 65 | 8 = 73`): `4096` -> `2048` (`2.0k`)
+    stdin.write('\x1b[<73;40;10M');
     await flush();
     expect(session.cfg.thinkBudget).toBe(2048);
 
@@ -1281,8 +1335,8 @@ describe('tx Code Mode TUI rendering regressions (blenderbot session 2531b2cee2)
     await flush();
     expect(session.cfg.thinkBudget).toBe(4096);
 
-    // Shift + SGR mouse wheel DOWN (`btn = 65 | 4 = 69`): steps `maxTokens` `65536` -> `32768`
-    stdin.write('\x1b[<69;40;10M');
+    // Ctrl + SGR mouse wheel DOWN (`btn = 65 | 16 = 81`): steps `maxTokens` `65536` -> `32768`
+    stdin.write('\x1b[<81;40;10M');
     await flush();
     expect(session.cfg.maxTokens).toBe(32768);
     await waitForText(stdout, 'out:32.8k');
@@ -1304,10 +1358,10 @@ describe('tx Code Mode TUI rendering regressions (blenderbot session 2531b2cee2)
     expect(actNowCalls).toBe(3);
     expect(bridgeControls.some((c) => c.action === 'act_now')).toBe(true);
 
-    // Rapid mouse-wheel burst all the way down to `0` (`off`) on a Baffle bridge NEVER calls `agent.actNow`
+    // Rapid modifier+wheel burst all the way down to `0` (`off`) on a Baffle bridge NEVER calls `agent.actNow`
     // directly from `App.jsx` (the bridge handles `set_budgets` in-stream without killing Pass 2)!
     const actBeforeWheelToZero = actNowCalls;
-    for (let k = 0; k < 7; k++) stdin.write('\x1b[<65;40;10M');
+    for (let k = 0; k < 7; k++) stdin.write('\x1b[<73;40;10M');
     await flush();
     expect(session.cfg.thinkBudget).toBe(0);
     expect(actNowCalls).toBe(actBeforeWheelToZero);

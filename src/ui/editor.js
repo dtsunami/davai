@@ -277,6 +277,14 @@ export function tokenizeRawInput(raw, pasteState) {
             events.push({ type: hasWordMod ? 'deleteWordBack' : 'backspace' });
           } else if (hasAlt && (code === 97 || code === 65)) {
             events.push({ type: 'actNow', via: 'key' });
+          } else if (hasAlt && (code === 61 || code === 43)) {
+            events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'up' });
+          } else if (hasAlt && (code === 45 || code === 95)) {
+            events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'down' });
+          } else if (hasAlt && (code === 46 || code === 62)) {
+            events.push({ type: 'budgetStep', target: 'out', dir: 'up' });
+          } else if (hasAlt && (code === 44 || code === 60)) {
+            events.push({ type: 'budgetStep', target: 'out', dir: 'down' });
           } else if (hasCtrl && code >= 97 && code <= 122) {
             events.push({ type: 'ctrl', key: String.fromCharCode(code) });
           } else if (code >= 32 && mod <= 2) {
@@ -289,7 +297,21 @@ export function tokenizeRawInput(raw, pasteState) {
           else if (code === 3) events.push({ type: hasWordMod ? 'deleteWordForward' : 'delete' });
           else if (code === 5) events.push({ type: 'pageUp' });
           else if (code === 6) events.push({ type: 'pageDown' });
-          else if (code === 27 && parts[2] === 13) events.push({ type: 'newline' });
+          else if (code === 27 && parts.length >= 3) {
+            // xterm modifyOtherKeys (`\x1b[27;<mod>;<codepoint>~`)
+            const chCode = parts[2];
+            if (chCode === 13) events.push({ type: 'newline' });
+            else if (hasAlt && (chCode === 97 || chCode === 65)) events.push({ type: 'actNow', via: 'key' });
+            else if (hasAlt && (chCode === 61 || chCode === 43)) {
+              events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'up' });
+            } else if (hasAlt && (chCode === 45 || chCode === 95)) {
+              events.push({ type: 'budgetStep', target: hasCtrl ? 'out' : 'think', dir: 'down' });
+            } else if (hasAlt && (chCode === 46 || chCode === 62)) {
+              events.push({ type: 'budgetStep', target: 'out', dir: 'up' });
+            } else if (hasAlt && (chCode === 44 || chCode === 60)) {
+              events.push({ type: 'budgetStep', target: 'out', dir: 'down' });
+            }
+          }
         }
         i += 1 + csi[0].length;
         continue;
@@ -341,6 +363,26 @@ export function tokenizeRawInput(raw, pasteState) {
         }
         if (next === 'a' || next === 'A') {
           events.push({ type: 'actNow', via: 'key' });
+          i += 2;
+          continue;
+        }
+        if (next === '=' || next === '+') {
+          events.push({ type: 'budgetStep', target: 'think', dir: 'up' });
+          i += 2;
+          continue;
+        }
+        if (next === '-' || next === '_') {
+          events.push({ type: 'budgetStep', target: 'think', dir: 'down' });
+          i += 2;
+          continue;
+        }
+        if (next === '.' || next === '>') {
+          events.push({ type: 'budgetStep', target: 'out', dir: 'up' });
+          i += 2;
+          continue;
+        }
+        if (next === ',' || next === '<') {
+          events.push({ type: 'budgetStep', target: 'out', dir: 'down' });
           i += 2;
           continue;
         }
@@ -817,11 +859,19 @@ export function applyEditorEvent(state, ev, opts = {}) {
     }
 
     case 'wheel': {
+      // Require a modifier (`Alt`, `Shift`, or `Ctrl`) so an unmodified scroll wheel
+      // never hijacks budgets when SGR mouse tracking is enabled (`DAVAI_MOUSE=1`):
+      //   - `Alt+Wheel` or `Shift+Wheel` -> `think` budget ±
+      //   - `Ctrl+Wheel` or `Alt+Shift+Wheel` -> `out` (`maxTokens`) budget ±
+      if (!ev.shift && !ev.alt && !ev.ctrl) {
+        return { state };
+      }
+      const isOut = ev.ctrl || (ev.alt && ev.shift);
       return {
         state,
         effect: {
           type: 'budgetStep',
-          target: ev.shift || ev.ctrl || ev.alt ? 'out' : 'think',
+          target: isOut ? 'out' : 'think',
           dir: ev.dir,
           via: 'wheel',
         },
@@ -956,14 +1006,32 @@ function inkKeyToEvent(input, key) {
   if (key.escape) return { type: 'escape' };
   if (key.leftArrow) return { type: key.ctrl || key.meta ? 'wordLeft' : 'left' };
   if (key.rightArrow) return { type: key.ctrl || key.meta ? 'wordRight' : 'right' };
-  if (key.upArrow) return { type: 'up' };
-  if (key.downArrow) return { type: 'down' };
+  if (key.upArrow) {
+    if (key.meta) return { type: 'budgetStep', target: key.shift || key.ctrl ? 'out' : 'think', dir: 'up' };
+    return { type: 'up' };
+  }
+  if (key.downArrow) {
+    if (key.meta) return { type: 'budgetStep', target: key.shift || key.ctrl ? 'out' : 'think', dir: 'down' };
+    return { type: 'down' };
+  }
   if (key.pageUp) return { type: 'pageUp' };
   if (key.pageDown) return { type: 'pageDown' };
   if (key.home) return { type: 'home' };
   if (key.end) return { type: 'end' };
   if (key.backspace || key.delete) {
     return { type: key.meta || key.ctrl ? 'deleteWordBack' : 'backspace' };
+  }
+  if (key.meta && (input === '=' || input === '+')) {
+    return { type: 'budgetStep', target: key.ctrl ? 'out' : 'think', dir: 'up' };
+  }
+  if (key.meta && (input === '-' || input === '_')) {
+    return { type: 'budgetStep', target: key.ctrl ? 'out' : 'think', dir: 'down' };
+  }
+  if (key.meta && (input === '.' || input === '>')) {
+    return { type: 'budgetStep', target: 'out', dir: 'up' };
+  }
+  if (key.meta && (input === ',' || input === '<')) {
+    return { type: 'budgetStep', target: 'out', dir: 'down' };
   }
   if (key.ctrl && input) return { type: 'ctrl', key: input.toLowerCase() };
   if (key.meta && (input === 'a' || input === 'A')) return { type: 'actNow', via: 'key' };

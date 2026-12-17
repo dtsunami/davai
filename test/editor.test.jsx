@@ -226,6 +226,36 @@ describe('shell and slash autocomplete + Tab/Shift+Tab cycling', () => {
     expect(fwd.cursor).toBe(1);
     const { effects: actEff } = runKeys('abcd', ['\x06'], { reservedCtrl: new Set(['f']) });
     expect(actEff).toEqual([{ type: 'ctrl', key: 'f' }]);
+
+    // Budget stepping via Alt+-/=, Alt+,/., CSI-u, modifyOtherKeys, and modifier+wheel (while ignoring bare wheel)
+    const { state: unmutated, effects: budgetEffs } = runKeys('draft', [
+      '\x1b-',          // Alt+- -> think down
+      '\x1b=',          // Alt+= -> think up
+      '\x1b+',          // Alt++ -> think up
+      '\x1b,',          // Alt+, -> out down
+      '\x1b.',          // Alt+. -> out up
+      '\x1b[61;3u',     // CSI-u Alt+= -> think up
+      '\x1b[27;3;45~',  // modifyOtherKeys Alt+- -> think down
+      '\x1b[<65;10;5M', // bare SGR wheel down -> ignored
+      '\x1b[<69;10;5M', // Shift+wheel down -> think down
+      '\x1b[<73;10;5M', // Alt+wheel down -> think down
+      '\x1b[<77;10;5M', // Alt+Shift+wheel down -> out down
+      '\x1b[<81;10;5M', // Ctrl+wheel down -> out down
+    ]);
+    expect(unmutated.value).toBe('draft');
+    expect(budgetEffs).toEqual([
+      { type: 'budgetStep', target: 'think', dir: 'down', via: 'key' },
+      { type: 'budgetStep', target: 'think', dir: 'up', via: 'key' },
+      { type: 'budgetStep', target: 'think', dir: 'up', via: 'key' },
+      { type: 'budgetStep', target: 'out', dir: 'down', via: 'key' },
+      { type: 'budgetStep', target: 'out', dir: 'up', via: 'key' },
+      { type: 'budgetStep', target: 'think', dir: 'up', via: 'key' },
+      { type: 'budgetStep', target: 'think', dir: 'down', via: 'key' },
+      { type: 'budgetStep', target: 'think', dir: 'down', via: 'wheel' },
+      { type: 'budgetStep', target: 'think', dir: 'down', via: 'wheel' },
+      { type: 'budgetStep', target: 'out', dir: 'down', via: 'wheel' },
+      { type: 'budgetStep', target: 'out', dir: 'down', via: 'wheel' },
+    ]);
   });
 
   it('completes git subcommands, npm run scripts from package.json, and file paths in shell mode', () => {

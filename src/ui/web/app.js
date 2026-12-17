@@ -2873,10 +2873,7 @@ function bind() {
     thinkingScrollPaused = dist > 32;
   });
 
-  $('budget-chip').addEventListener('wheel', (e) => {
-    e.preventDefault();
-    const target = e.shiftKey || e.ctrlKey || e.altKey ? 'out' : 'think';
-    const dir = e.deltaY < 0 ? 'up' : 'down';
+  function stepBudgetRemote(target, dir) {
     api('/api/budget', { step: { target, dir } })
       .then((r) => {
         if (state.session) {
@@ -2887,6 +2884,14 @@ function bind() {
         }
       })
       .catch(() => {});
+  }
+
+  $('budget-chip').addEventListener('wheel', (e) => {
+    if (!e.shiftKey && !e.altKey && !e.ctrlKey) return;
+    e.preventDefault();
+    const target = e.ctrlKey || (e.altKey && e.shiftKey) ? 'out' : 'think';
+    const dir = e.deltaY < 0 ? 'up' : 'down';
+    stepBudgetRemote(target, dir);
   }, { passive: false });
   $('budget-chip').onclick = () => toggleThinkPop();
   $('approve-yes').onclick = () => answer(true);
@@ -3030,6 +3035,26 @@ function bind() {
     if (((e.ctrlKey && e.key === 'o') || (e.altKey && e.key.toLowerCase() === 'a')) && state.busy) {
       e.preventDefault();
       triggerActNow();
+      return;
+    }
+    if (e.altKey && !e.metaKey && (e.key === '=' || e.key === '+')) {
+      e.preventDefault();
+      stepBudgetRemote(e.ctrlKey ? 'out' : 'think', 'up');
+      return;
+    }
+    if (e.altKey && !e.metaKey && (e.key === '-' || e.key === '_')) {
+      e.preventDefault();
+      stepBudgetRemote(e.ctrlKey ? 'out' : 'think', 'down');
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === '.' || e.key === '>')) {
+      e.preventDefault();
+      stepBudgetRemote('out', 'up');
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === ',' || e.key === '<')) {
+      e.preventDefault();
+      stepBudgetRemote('out', 'down');
       return;
     }
     if (e.ctrlKey && e.key === 'g') { e.preventDefault(); setTab(currentTab === 'ctx' ? 'chat' : 'ctx'); }

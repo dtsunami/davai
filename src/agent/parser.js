@@ -24,6 +24,7 @@ const FENCE = /^([ \t]*)(`{3,}|~{3,})[ \t]*([^\s`]*)[ \t]*\r?$/;
  * unclosed CommonMark backtick spans in the prefix.
  */
 const INLINE_DA_OPS_FENCE = /^(.*\S)[ \t]*(`{3,}|~{3,})[ \t]*(da_ops|bf_ops)[ \t]*\r?$/i;
+const XML_OPS_OPEN = /^[ \t]*<(da_ops|bf_ops)>[ \t]*\r?$/i;
 const PAYLOAD_OPEN = /^[ \t]*--(davai|baffle):([A-Za-z0-9_.-]+)--[ \t]*\r?$/;
 const payloadCloseFor = (ns) => new RegExp(`^[ \\t]*--${ns}:end--[ \\t]*\\r?$`);
 
@@ -74,6 +75,39 @@ export function scanBlocks(text) {
         prose.push(inline[1]);
         m = [lines[i], '', inline[2], inline[3]];
         inlineFence = true;
+      } else if (XML_OPS_OPEN.test(lines[i])) {
+        const xmlTag = lines[i].match(XML_OPS_OPEN)[1].toLowerCase();
+        const xmlClose = new RegExp(`^[ \\t]*<\\/${xmlTag}>[ \\t]*\\r?$`, 'i');
+        const start = i;
+        const body = [];
+        i++;
+        let closed = false;
+        let activePayloadNs = null;
+        while (i < lines.length) {
+          const rawLine = lines[i].replace(/\r$/, '');
+          if (!activePayloadNs) {
+            const om = rawLine.match(PAYLOAD_OPEN);
+            if (om && om[2] !== 'end') activePayloadNs = om[1];
+          } else if (payloadCloseFor(activePayloadNs).test(rawLine)) {
+            activePayloadNs = null;
+          }
+          if (!activePayloadNs && xmlClose.test(rawLine)) {
+            closed = true;
+            i++;
+            break;
+          }
+          body.push(rawLine);
+          i++;
+        }
+        blocks.push({
+          kind: 'da_ops',
+          lang: xmlTag,
+          body: body.join('\n'),
+          start,
+          unterminated: !closed,
+          xmlFence: true,
+        });
+        continue;
       } else {
         prose.push(lines[i]);
         i++;
@@ -396,6 +430,7 @@ export function extract(text) {
   const reasons = [];
   if (abortedCount > 0) reasons.push('restarted after aborted repeated-op block');
   if (firstErr && validBlocks.length > 0) reasons.push('discarded malformed earlier da_ops block');
+  if (dedupedBlocks.some((vb) => vb.block.xmlFence)) reasons.push('xml ops wrapper');
   if (dedupedBlocks.some((vb) => vb.block.inlineFence)) reasons.push('inline opening fence');
   if (dedupedBlocks.some((vb) => vb.block.inlineCloseFence)) reasons.push('inline closing fence');
   if (dedupedBlocks.some((vb) => vb.block.unterminated)) reasons.push('no closing fence');

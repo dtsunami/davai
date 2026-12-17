@@ -2,8 +2,9 @@
  * Live Thinking & Output Budget Ladders + Bridge Control Relay (`src/ui/budgets.js`).
  *
  * Lets the operator dial `cfg.thinkBudget` (`off` ↔ `256` .. `32k` ↔ `auto`) and
- * `cfg.maxTokens` (`1k` .. `128k`) mid-stream with the mouse wheel or `Alt+↑/↓`,
- * and trigger instant KV-cached `act_now` ("Stop Thinking & Act") over Baffle's bridge.
+ * `cfg.maxTokens` (`1k` .. `128k`) mid-stream with `Alt+-/=` (`Alt+↑/↓`, or opt-in
+ * `DAVAI_MOUSE=1` `Alt/Shift+Wheel`) and `Alt+,/.` (`Alt+Shift+↑/↓`), and trigger
+ * instant KV-cached `act_now` ("Stop Thinking & Act") over Baffle's bridge.
  */
 import { formatTokens } from './theme.js';
 

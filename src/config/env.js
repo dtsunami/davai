@@ -501,6 +501,11 @@ export function loadConfig(opts = {}) {
     // Opt-in transactional JS DSL (`tx` op). Off by default so the battle-tested
     // declarative `da_ops` baseline is unchanged unless explicitly enabled.
     codeMode: bool(merged.DAVAI_CODE_MODE, false),
+    // Terminal SGR mouse tracking (`\x1b[?1000h\x1b[?1006h`) is off by default so
+    // console scrollback, VS Code wheel scrolling, and text selection are never trapped.
+    // Operators who want modifier-wheel budget stepping (`Alt+Wheel` / `Shift+Wheel`)
+    // can opt in via `DAVAI_MOUSE=true` (or `DAVAI_WHEEL_ALWAYS=true`).
+    mouse: bool(merged.DAVAI_MOUSE ?? merged.DAVAI_WHEEL_ALWAYS, false),
     // Auto-approve shell ops. Deliberately not a persisted setting (see settings.js):
     // it lives for one run, or for one `/yolo` toggle, and never outlives the session.
     yolo: bool(merged.DAVAI_YOLO, false),
