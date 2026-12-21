@@ -350,10 +350,14 @@ export function App({ session, initialInput }) {
     const offBridge = session.bridgeLink?.subscribe
       ? session.bridgeLink.subscribe(() => setTick((t) => t + 1))
       : null;
+    const offName = session.onNameChange
+      ? session.onNameChange(() => setTick((t) => t + 1))
+      : null;
 
     return () => {
       for (const [name, fn] of Object.entries(handlers)) agent.off(name, fn);
       if (offBridge) offBridge();
+      if (offName) offName();
       clearTimeout(frameRef.current);
       clearTimeout(thinkFrameRef.current);
       clearInterval(meterTimerRef.current);
@@ -375,7 +379,7 @@ export function App({ session, initialInput }) {
         setHistory((h) => [...h, { key: nextKey++, ...ev.data }]);
       } else if (ev.type === 'pane') {
         setPane(ev.data?.pane ?? null);
-      } else if (ev.type === 'session-changed') {
+      } else if (ev.type === 'session-changed' || ev.type === 'session-name') {
         setTick((t) => t + 1);
       } else if (ev.type === 'approval-resolved') {
         // A browser (or a second tab) answered the request this pane is showing. The bus
@@ -689,6 +693,14 @@ export function App({ session, initialInput }) {
                 allowed: decision.allow,
                 edited: decision.cmd,
               });
+              if (decision.enabledYolo) {
+                push({
+                  type: 'warning',
+                  message: 'yolo on — shell commands run without asking (/yolo off to disable)',
+                });
+                setTick((t) => t + 1);
+                session.bus?.publish('session-changed', null);
+              }
             }
             setApproval(null);
           }}
@@ -772,6 +784,8 @@ export function App({ session, initialInput }) {
         stats={stats}
         throughput={throughput}
         bridgeLink={session.bridgeLink}
+        sessionName={session.name}
+        tabTitle={session.tabTitle}
         width={width}
         exitArmed={exitArmed}
         budgetFlash={budgetFlash}
@@ -1055,7 +1069,7 @@ function HistoryItem({ item, width = 80 }) {
   }
 }
 
-const MUTATING = new Set(['write', 'replace', 'delete', 'move', 'tx', 'shell']);
+const MUTATING = new Set(['write', 'replace', 'delete', 'move', 'tx', 'shell', 'session.name']);
 
 function describeOp(op, maxCols = 120) {
   let raw;
@@ -1075,6 +1089,9 @@ function describeOp(op, maxCols = 120) {
       break;
     case 'read':
       raw = `read: ${op.path}${op.lines ? ` [${op.lines[0]}-${op.lines[1]}]` : ''}`;
+      break;
+    case 'session.name':
+      raw = `session.name: ${op.name || '(clear)'}`;
       break;
     default:
       raw = `${op.op}: ${op.path}`;
@@ -1105,6 +1122,11 @@ function summarizeResult(r, maxCols = 120) {
       break;
     case 'shell':
       raw = `$ ${x.cmd} (exit ${x.exitCode}, ${x.durationMs}ms)`;
+      break;
+    case 'session.name':
+      raw = x.name
+        ? `session named "${x.name}" (${x.tabTitle})`
+        : `session name cleared (${x.tabTitle || 'davai'})`;
       break;
     default:
       raw = r.op;

@@ -95,4 +95,31 @@ describe('the rest of the surface', () => {
     });
     expect(a.input).toBe('check it');
   });
+
+  it('parses --name, --web-key, --open, and --copy-url for Baffle CLI parity', () => {
+    const a = parseArgs([
+      '--name',
+      'incident-42',
+      '--web-key',
+      'my-secret-key',
+      '--open',
+      '--copy-url',
+      'audit',
+      'auth',
+    ]);
+    expect(a.name).toBe('incident-42');
+    expect(a.web).toBe(true);
+    expect(a.webOpen).toBe(true);
+    expect(a.copyWebUrl).toBe(true);
+    expect(a.webKey).toBe('my-secret-key');
+    expect(a.overrides).toEqual({
+      DAVAI_SESSION_NAME: 'incident-42',
+      DAVAI_WEB_TOKEN: 'my-secret-key',
+    });
+    expect(a.input).toBe('audit auth');
+
+    expect(() => parseArgs(['--name'])).toThrow(UsageError);
+    expect(() => parseArgs(['--name', '--web'])).toThrow(UsageError);
+    expect(() => parseArgs(['--web-key'])).toThrow(UsageError);
+  });
 });

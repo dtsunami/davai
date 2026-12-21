@@ -94,7 +94,7 @@ export function createWebServer({
   token,
 }) {
   assertSafeBind({ host, yolo: Boolean(session.cfg?.yolo) });
-  const secret = token || makeToken();
+  let secret = token || makeToken();
   /** @type {Set<import('node:http').ServerResponse>} */
   const clients = new Set();
 
@@ -163,6 +163,9 @@ export function createWebServer({
       );
     }
     if (req.method === 'POST' && url.pathname === '/api/paste') return postPaste(req, res);
+    if (req.method === 'POST' && (url.pathname === '/api/name' || url.pathname === '/api/session/name')) {
+      return postName(req, res);
+    }
     if (req.method === 'POST' && url.pathname === '/api/submit') return postSubmit(req, res);
     if (req.method === 'POST' && url.pathname === '/api/approve') return postApprove(req, res);
     if (req.method === 'POST' && url.pathname === '/api/act') return postAct(req, res);
@@ -215,8 +218,12 @@ export function createWebServer({
 
   function describe() {
     const { cfg, log, sandbox } = session;
+    const sessionName = session.name || log?.name || '';
+    const tabTitle = session.tabTitle || log?.tabTitle || (sessionName ? `davai-${sessionName}` : 'davai');
     return {
       id: log.id,
+      sessionName,
+      tabTitle,
       cwd: cfg.cwd,
       writeRoot: sandbox.writeRoot,
       provider: cfg.provider,
@@ -794,6 +801,38 @@ export function createWebServer({
     });
   }
 
+  function postName(req, res) {
+    body(req, (err, data) => {
+      if (err) return json(res, { error: err.message }, 400);
+      const rawName = String(data?.name ?? '').trim();
+      const shouldClear = !rawName || /^(?:clear|--clear|none|off|reset)$/i.test(rawName);
+      const target = shouldClear ? '' : rawName;
+      let updated;
+      if (typeof session.setName === 'function') {
+        updated = session.setName(target, { source: 'web' });
+      } else if (typeof session.log?.setName === 'function') {
+        updated = session.log.setName(target, { source: 'web' });
+        bus.publish('session-name', updated);
+        bus.publish('session-changed', null);
+      } else {
+        const clean = target.replace(/^(?:davai|baffle)-/i, '').trim().slice(0, 80);
+        updated = { name: clean, tabTitle: clean ? `davai-${clean}` : 'davai', source: 'web' };
+        session.name = updated.name;
+        session.tabTitle = updated.tabTitle;
+        bus.publish('session-name', updated);
+        bus.publish('session-changed', null);
+      }
+      bus.publish('transcript', {
+        type: 'notice',
+        message: updated.name
+          ? `session named "${updated.name}" → tab title "${updated.tabTitle}"`
+          : 'session name cleared (tab title "davai")',
+        origin: 'web',
+      });
+      json(res, { ok: true, name: updated.name, tabTitle: updated.tabTitle });
+    });
+  }
+
   function postSubmit(req, res) {
     body(req, (err, data) => {
       if (err) return json(res, { error: err.message }, 400);
@@ -814,8 +853,15 @@ export function createWebServer({
   function postApprove(req, res) {
     body(req, (err, data) => {
       if (err) return json(res, { error: err.message }, 400);
+      if (data?.allow && data?.enableYolo && session.cfg) {
+        assertSafeBind({ host, yolo: true });
+        session.cfg.yolo = true;
+        session.log?.event?.('yolo', { enabled: true });
+        bus.publish('session-changed', null);
+      }
       const ok = bus.resolveApproval(String(data?.id || ''), {
         allow: Boolean(data?.allow),
+        ...(data?.enableYolo ? { enabledYolo: true } : {}),
         ...(data?.cmd ? { cmd: String(data.cmd) } : {}),
         ...(data?.secret ? { secret: String(data.secret) } : {}),
       });
@@ -1037,23 +1083,38 @@ export function createWebServer({
     });
   }
 
+  function resolveConnectHost() {
+    if (isLoopback(host)) return 'localhost';
+    if (host === '0.0.0.0' || host === '::') {
+      const nets = Object.values(os.networkInterfaces()).flat();
+      return nets.find((i) => i && i.family === 'IPv4' && !i.internal)?.address || 'localhost';
+    }
+    return host;
+  }
+
   return {
     server,
-    token: secret,
+    get token() {
+      return secret;
+    },
     get port() {
       const a = server.address();
       return typeof a === 'object' && a ? a.port : port;
     },
+    baseUrl() {
+      return `http://${resolveConnectHost()}:${this.port}/`;
+    },
     url() {
       // 0.0.0.0 means "every interface", and pasting it into a browser reaches nothing.
       // Print a LAN address instead, since the banner's URL is meant to be typed.
-      let h = host;
-      if (isLoopback(host)) h = 'localhost';
-      else if (host === '0.0.0.0' || host === '::') {
-        const nets = Object.values(os.networkInterfaces()).flat();
-        h = nets.find((i) => i && i.family === 'IPv4' && !i.internal)?.address || 'localhost';
-      }
-      return `http://${h}:${this.port}/?token=${secret}`;
+      return `${this.baseUrl()}?token=${secret}`;
+    },
+    rotateToken(nextToken) {
+      const candidate = typeof nextToken === 'string' && nextToken.trim() ? nextToken.trim() : makeToken();
+      secret = candidate;
+      for (const res of clients) res.end();
+      clients.clear();
+      return secret;
     },
     listen() {
       return new Promise((resolve, reject) => {

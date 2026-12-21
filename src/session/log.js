@@ -116,10 +116,26 @@ export function redact(value) {
   return value;
 }
 
+export function normalizeSessionName(raw) {
+  return String(raw ?? '')
+    .replace(/\p{Cc}+/gu, ' ')
+    .trim()
+    .replace(/^(?:davai|baffle)-/i, '')
+    .trim()
+    .slice(0, 80);
+}
+
+export function formatTabTitle(name = '') {
+  const clean = normalizeSessionName(name);
+  return clean ? `davai-${clean}` : 'davai';
+}
+
 export class SessionLog {
-  /** @param {{home: string, cfg: object, id?: string, resumedFrom?: string}} opts */
-  constructor({ home, cfg, id, resumedFrom }) {
+  /** @param {{home: string, cfg: object, id?: string, resumedFrom?: string, name?: string}} opts */
+  constructor({ home, cfg, id, resumedFrom, name }) {
     this.id = id || crypto.randomBytes(5).toString('hex');
+    this.name = normalizeSessionName(name ?? cfg?.sessionName ?? '');
+    this.tabTitle = formatTabTitle(this.name);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
     this.dir = path.join(home, 'sessions', `${stamp}-${this.id}`);
     fs.mkdirSync(this.dir, { recursive: true });
@@ -133,6 +149,7 @@ export class SessionLog {
 
     this.meta = {
       id: this.id,
+      ...(this.name ? { name: this.name, tabTitle: this.tabTitle } : {}),
       startedAt: new Date().toISOString(),
       cwd: cfg.cwd,
       provider: cfg.provider,
@@ -177,6 +194,26 @@ export class SessionLog {
     } catch {
       /* logging must never take down the REPL */
     }
+  }
+
+  /**
+   * Set or clear the human-friendly session & terminal/browser tab name (`davai-<name>`).
+   */
+  setName(rawName, { source = 'operator', silent = false } = {}) {
+    this.name = normalizeSessionName(rawName);
+    this.tabTitle = formatTabTitle(this.name);
+    if (this.name) {
+      this.meta.name = this.name;
+      this.meta.tabTitle = this.tabTitle;
+    } else {
+      delete this.meta.name;
+      delete this.meta.tabTitle;
+    }
+    this.#writeMeta();
+    if (!silent) {
+      this.event('session-name', { name: this.name, tabTitle: this.tabTitle, source });
+    }
+    return { name: this.name, tabTitle: this.tabTitle, source };
   }
 
   /**

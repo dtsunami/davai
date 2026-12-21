@@ -23,7 +23,7 @@ import {
  * Aliases the switch in commands.js accepts but HELP does not list. They are worth
  * completing and not worth documenting twice.
  */
-const ALIASES = ['/perf', '/throughput', '/speed', '/quit', '/q', '/?', '/providers', '/profile', '/repl', '/flight', '/baffle', '/gpu'];
+const ALIASES = ['/perf', '/throughput', '/speed', '/quit', '/q', '/?', '/providers', '/profile', '/repl', '/flight', '/baffle', '/gpu', '/rename', '/title'];
 
 /**
  * Derived from the same table the help text and the web client use, rather than kept
@@ -88,9 +88,9 @@ export function completeInput(value, cursor, session = {}, opts = {}) {
     return completeShellInput(value, cursor, session, { cwd });
   }
 
-  // --- `sh <cmd>` in Composer delegates the command tail to shell completion ---
-  if (/^sh\s+/.test(before)) {
-    const shPrefixLen = before.match(/^sh\s+/)[0].length;
+  // --- `sh <cmd>` / `$ <cmd>` in Composer delegates the command tail to shell completion ---
+  if (/^(?:sh|\$)\s+/.test(before)) {
+    const shPrefixLen = before.match(/^(?:sh|\$)\s+/)[0].length;
     const sub = completeShellInput(
       value.slice(shPrefixLen),
       cursor - shPrefixLen,
@@ -244,6 +244,28 @@ function completeSlashArgs(value, cursor, session, { cwd } = {}) {
         return matchWords(['off', '512', '1k', '2k', '4k', '8k', '16k', '32k', 'auto']);
       }
       return matchWords(['1k', '2k', '4k', '8k', '16k', '32k', '64k', '128k']);
+
+    case '/name':
+    case '/rename':
+    case '/title':
+      return matchWords(['clear']);
+
+    case '/web':
+      return matchWords(['status', 'start', 'stop', 'copy', 'open', 'rotate']);
+
+    case '/context':
+      return matchWords(['drop-pastes']);
+
+    case '/copy': {
+      const nums = (session?.artifacts?.items || []).map((it) => String(it.n));
+      return nums.length ? matchWords(nums) : null;
+    }
+
+    case '/save': {
+      const pathRes = completePathCandidates(partial, session?.sandbox, { cwd, trailingSpace: true });
+      if (!pathRes) return null;
+      return buildResult(value, [tokenStart, cursor], pathRes);
+    }
 
     case '/yolo':
       return matchWords(['on', 'off']);

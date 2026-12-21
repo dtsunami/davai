@@ -216,12 +216,16 @@ export function createDispatcher({ session, view }) {
     // Commands still run immediately — /context while it works is the point of them —
     // and `sh <cmd>` / `tx <code>` route to `handleCommand` (where `tx` queues itself
     // atomically for the next turn boundary).
+    const isDotCmd = /^\.(?:yolo|help|exit|quit|clear|name|rename|title|status|web|copy|save|act|nudge|compact|tps|sessions)(?:\s|$)/i.test(
+      text,
+    );
     const isOperatorOp =
       text === 'sh' ||
       text.startsWith('sh ') ||
+      text.startsWith('$ ') ||
       text === 'tx' ||
       /^tx[\s\n]/.test(text);
-    if (busyNow && !text.startsWith('/') && !isOperatorOp) {
+    if (busyNow && !text.startsWith('/') && !isDotCmd && !isOperatorOp) {
       const { text: cleaned, segments } = collectAttachments(text);
       const steerCalled = opts?.preempt
         ? agent.steer(cleaned, segments, { preempt: true })

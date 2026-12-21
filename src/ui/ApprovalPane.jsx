@@ -57,6 +57,11 @@ export function ApprovalPane({ request, session, onRespond }) {
       if (input === 'n' || key.escape || (key.ctrl && input === 'c')) {
         return onRespond({ allow: false });
       }
+      if ((input === 'a' || input === 'A') && !request.operator) {
+        if (session?.cfg) session.cfg.yolo = true;
+        session?.log?.event?.('yolo', { enabled: true });
+        return onRespond({ allow: true, enabledYolo: true });
+      }
       if (input === 'e') {
         cmdEditor.setBuffer(request.op.cmd || '', (request.op.cmd || '').length);
         setIsEditing(true);
@@ -65,7 +70,9 @@ export function ApprovalPane({ request, session, onRespond }) {
     { isActive: !sudo && !isEditing },
   );
 
-  let help = 'y run · n deny · e edit first · this cannot be undone';
+  let help = request.operator
+    ? 'y run · n deny · e edit first · this cannot be undone'
+    : 'y run · n deny · e edit first · a approve + yolo · this cannot be undone';
   if (sudo) {
     help = request.operator
       ? 'enter run · esc cancel · kept in memory only, never logged'

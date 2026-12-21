@@ -30,7 +30,8 @@ import { splitLeakedGeminiText } from '../providers/gemini.js';
 const REPLAY_BUDGET = 0.5;
 
 /**
- * Resolve a session by full id, unique id prefix, or (with no id) the most recent.
+ * Resolve a session by full id, session name (`auth-fix` or `davai-auth-fix`), unique id
+ * prefix, unique session-name prefix, or (with no id) the most recent.
  * @param {string} home
  * @param {string} [id]
  * @returns {object|null} the session meta, plus `dir`
@@ -40,17 +41,58 @@ export function findSession(home, id) {
   if (!rows.length) return null;
   if (!id || id === 'last') return rows[0];
 
-  const exact = rows.find((s) => s.id === id);
+  const query = String(id).trim();
+  const exact = rows.find((s) => s.id === query);
   if (exact) return exact;
 
-  const prefixed = rows.filter((s) => s.id.startsWith(id));
+  const normQuery = query.replace(/^(?:davai|baffle)-/i, '').trim().toLowerCase();
+  if (normQuery) {
+    // `rows` is sorted newest-first, so resuming a named session across multiple hops
+    // naturally picks the latest hop carrying that session name.
+    const exactNamed = rows.find(
+      (s) =>
+        (typeof s.name === 'string' && s.name.toLowerCase() === normQuery) ||
+        (typeof s.tabTitle === 'string' && s.tabTitle.toLowerCase() === query.toLowerCase()),
+    );
+    if (exactNamed) return exactNamed;
+  }
+
+  const prefixed = rows.filter((s) => s.id.startsWith(query));
   if (prefixed.length === 1) return prefixed[0];
   if (prefixed.length > 1) {
     throw new Error(
-      `session id "${id}" is ambiguous: ${prefixed.map((s) => s.id).join(', ')}`,
+      `session id "${query}" is ambiguous: ${prefixed.map((s) => s.id).join(', ')}`,
     );
   }
+
+  if (normQuery) {
+    const namedPrefixed = rows.filter(
+      (s) => typeof s.name === 'string' && s.name.toLowerCase().startsWith(normQuery),
+    );
+    const distinctNames = new Set(namedPrefixed.map((s) => s.name.toLowerCase()));
+    if (distinctNames.size === 1) return namedPrefixed[0];
+    if (distinctNames.size > 1) {
+      throw new Error(
+        `session name "${query}" is ambiguous: ${[...distinctNames].join(', ')}`,
+      );
+    }
+  }
   return null;
+}
+
+/**
+ * Read the most recent session name from `meta.json` or `transcript.jsonl` (`session-name` events).
+ */
+export function readSessionName(session) {
+  let latest = typeof session?.name === 'string' ? session.name : '';
+  if (session?.dir) {
+    for (const ev of readTranscript(session.dir)) {
+      if (ev.type === 'session-name' && typeof ev.name === 'string') {
+        latest = ev.name;
+      }
+    }
+  }
+  return latest;
 }
 
 /**

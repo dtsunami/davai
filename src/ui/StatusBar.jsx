@@ -5,7 +5,18 @@ import { colors, glyphs, bar, usageColor, formatCost, formatTokens } from './the
 import { renderSparkline } from './throughput.js';
 import { formatThinkBudget } from './budgets.js';
 
-export function StatusBar({ cfg, ledger, stats, throughput, bridgeLink, width, exitArmed, budgetFlash }) {
+export function StatusBar({
+  cfg,
+  ledger,
+  stats,
+  throughput,
+  bridgeLink,
+  sessionName,
+  tabTitle,
+  width,
+  exitArmed,
+  budgetFlash,
+}) {
   const bridgeSt = bridgeLink?.status ? bridgeLink.status() : null;
   const bridgeHw = bridgeLink?.lastHw || null;
   const tokens = ledger.tokens;
@@ -15,7 +26,7 @@ export function StatusBar({ cfg, ledger, stats, throughput, bridgeLink, width, e
 
   const snap = throughput ? throughput.snapshot(Date.now(), { seriesPoints: 10 }) : null;
   const tpsVal = snap ? (snap.active ? snap.currentTps : snap.avgTps) : 0;
-  const sparkWidth = compact || cfg.codeMode || cfg.yolo ? 6 : 10;
+  const sparkWidth = compact || cfg.codeMode || cfg.yolo || sessionName ? 6 : 10;
   const spark = snap && snap.series.length ? renderSparkline(snap.series, { width: sparkWidth }) : '';
 
   return (
@@ -25,6 +36,14 @@ export function StatusBar({ cfg, ledger, stats, throughput, bridgeLink, width, e
           `width`, Yoga flex-shrank each sibling <Text> into 1-6 char vertical columns. */}
       <Text wrap="truncate-end">
         <Text color={colors.dim}>{dir}</Text>
+        {sessionName ? (
+          <>
+            <Text color={colors.dim}> {glyphs.bullet} </Text>
+            <Text color={colors.accent} bold>
+              {tabTitle || `davai-${sessionName}`}
+            </Text>
+          </>
+        ) : null}
         {bridgeSt ? (
           <>
             <Text color={colors.dim}> {glyphs.bullet} </Text>

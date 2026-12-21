@@ -4,10 +4,37 @@
  * policy is the front end's business: the REPL prompts unless yolo is on, headless
  * allows with --yes/--yolo and otherwise denies.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { openChannel, SUDO_FN, callsSudoNonInteractive } from '../askpass.js';
+import { isInside } from '../sandbox.js';
+import { truncateMiddle } from './readers.js';
 
 const MAX_OUTPUT = 100_000;
+/** Cap raw buffered stream capture in RAM before spilling/middle-truncating (8 MB). */
+const MAX_RAW_CAPTURE = 8 * 1024 * 1024;
+let shellSpillSeq = 0;
+
+/**
+ * Keep what a terminal would display: collapse carriage-return (`\r`) progress-bar frames
+ * on each line while normalizing `\r\n` to `\n`.
+ */
+export function collapseCarriageReturns(text) {
+  if (!text || !text.includes('\r')) return text;
+  return text
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => {
+      if (!line.includes('\r')) return line;
+      const parts = line.split('\r');
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i] !== '') return parts[i];
+      }
+      return '';
+    })
+    .join('\n');
+}
 /**
  * How long after killing the process tree we wait for pipes to hit EOF on their own.
  * If an orphaned descendant escaped the group/tree and still holds stdout or stderr open,
@@ -230,20 +257,41 @@ function spawnShell(op, ctx, extra = {}) {
     let settled = false;
     let graceTimer = null;
 
-    const cap = (buf, chunk) => {
-      if (buf.length >= MAX_OUTPUT) {
+    const capRaw = (buf, chunk) => {
+      if (buf.length >= MAX_RAW_CAPTURE) {
         truncated = true;
         return buf;
       }
-      return buf + chunk;
+      const next = buf + chunk;
+      if (next.length > MAX_RAW_CAPTURE) {
+        truncated = true;
+        return next.slice(0, MAX_RAW_CAPTURE);
+      }
+      return next;
     };
 
     child.stdout.on('data', (d) => {
-      stdout = cap(stdout, d.toString());
+      stdout = capRaw(stdout, d.toString());
     });
     child.stderr.on('data', (d) => {
-      stderr = cap(stderr, d.toString());
+      stderr = capRaw(stderr, d.toString());
     });
+
+    const spillIfReadable = (label, fullText) => {
+      if (!ctx.journal?.dir) return '';
+      const outDir = path.join(ctx.journal.dir, 'shell-output');
+      // Only advertise a spill file when the session directory is inside the sandbox's readRoots.
+      const readable = Boolean(ctx.sandbox?.readRoots?.some((r) => isInside(r, outDir)));
+      if (!readable) return '';
+      try {
+        fs.mkdirSync(outDir, { recursive: true });
+        const file = path.join(outDir, `run-${process.pid}-${++shellSpillSeq}-${label}.log`);
+        fs.writeFileSync(file, fullText, 'utf8');
+        return file;
+      } catch {
+        return '';
+      }
+    };
 
     const finish = (code) => {
       if (settled) return;
@@ -252,13 +300,30 @@ function spawnShell(op, ctx, extra = {}) {
       clearTimeout(graceTimer);
       ctx.signal?.removeEventListener('abort', onAbort);
       const durationMs = Date.now() - started;
+      const cleanOut = collapseCarriageReturns(stdout);
+      const cleanErr = collapseCarriageReturns(stderr);
+      let fullOutputPath;
+      let shapedOut = cleanOut;
+      let shapedErr = cleanErr;
+      if (cleanOut.length > MAX_OUTPUT) {
+        truncated = true;
+        const spill = spillIfReadable('stdout', cleanOut);
+        if (spill) fullOutputPath = spill;
+        shapedOut = truncateMiddle(cleanOut, MAX_OUTPUT, spill).text;
+      }
+      if (cleanErr.length > MAX_OUTPUT) {
+        truncated = true;
+        const spill = spillIfReadable('stderr', cleanErr);
+        if (spill && !fullOutputPath) fullOutputPath = spill;
+        shapedErr = truncateMiddle(cleanErr, MAX_OUTPUT, spill).text;
+      }
       resolve({
         cmd: op.cmd,
         cwd: ctx.sandbox.rel(cwd),
         exitCode: code,
         durationMs,
-        stdout: stdout.slice(0, MAX_OUTPUT),
-        stderr: stderr.slice(0, MAX_OUTPUT),
+        stdout: shapedOut,
+        stderr: shapedErr,
         ...(killReason === 'cancel' ? { cancelled: true } : {}),
         ...noteFor({
           cmd: op.cmd,
@@ -266,12 +331,13 @@ function spawnShell(op, ctx, extra = {}) {
           killReason,
           durationMs,
           code,
-          stdout,
-          stderr,
+          stdout: shapedOut,
+          stderr: shapedErr,
           timeout: ctx.shellTimeout,
           sudoReady: extra.sudoReady,
         }),
         ...(truncated ? { outputTruncated: true } : {}),
+        ...(fullOutputPath ? { fullOutputPath } : {}),
       });
     };
 

@@ -18,9 +18,11 @@ import { runCompact } from '../context/manage.js';
 import { formatTokens, glyphs } from './theme.js';
 
 const HELP = `Commands
-  sh <cmd>            run a shell command; output is added to context (sudo asks for a password)
+  sh <cmd>            run a shell command; output is added to context (also $ <cmd>; sudo asks)
   tx <code>           run JS in the CoW tx REPL (queues for next turn boundary if busy)
   /tx [on|off|code]   toggle LLM Code Mode, open the tx REPL pane, or run/inspect tx
+  /name [title|clear] name session & terminal/browser tab as davai-<title>
+  /web [sub]          web UI sidecar: status | start [port] | stop | copy | open | rotate
   /think [off|2k|auto|show|hide]  set thinking budget or toggle display (alt+-/= or alt+↑↓)
   /budget [thk] [out] set thinking & max output budgets live (alt+,/. adjusts out)
   /act [steer note]   stop thinking & act immediately (also ctrl+o / alt+a)
@@ -28,12 +30,15 @@ const HELP = `Commands
   /model [id|query]   model and settings pane (--save to remember it for next time)
   /bridge             embedded Baffle E2EE Modal GPU telemetry & worker logs (also ctrl+b)
   /tps                token/s and time-to-first-token, per turn and per model (also ctrl+t)
-  /context            context breakdown (also ctrl+g)
+  /context            context breakdown (also ctrl+g; /context drop-pastes clears pastes)
   /artifacts          artifacts from this session (also ctrl+a)
+  /copy [n]           copy artifact #n (or latest) to clipboard
+  /save [n] [path]    save artifact #n (or latest) to a workspace path
   /image [path]       attach an image (no path = clipboard, Windows)
   /video <path>       attach a video (Gemini only)
   /youtube <url>      attach a YouTube video; add minutes to cost it accurately
   /compact            compact the context now
+  /status             live session, model, context, web UI & bridge summary
   /sessions           recent sessions
   /stream [n]         streamed reasoning + text for a turn, read back from disk
   /breadcrumbs [n]    flight-recorder phase & hang/lag breadcrumbs for this session
@@ -131,9 +136,9 @@ export async function handleCommand(text, deps) {
   const { session, push, setPane, exit, refresh } = deps;
   const { cfg, ledger, sandbox, log, agent, history } = session;
 
-  // --- sh <cmd> (req 13) ---
-  if (text === 'sh' || text.startsWith('sh ')) {
-    const cmd = text.slice(2).trim();
+  // --- sh <cmd> / $ <cmd> (req 13) ---
+  if (text === 'sh' || text.startsWith('sh ') || text.startsWith('$ ')) {
+    const cmd = (text.startsWith('$ ') ? text.slice(1) : text.slice(2)).trim();
     if (!cmd) {
       push({ type: 'info', text: 'usage: sh <command>' });
       return { handled: true };
@@ -230,9 +235,16 @@ export async function handleCommand(text, deps) {
     return { handled: true };
   }
 
-  if (!text.startsWith('/')) return { handled: false };
+  const normalizedText = /^\.(?:yolo|help|exit|quit|clear|name|rename|title|status|web|copy|save|act|nudge|compact|tps|sessions)(?:\s|$)/i.test(
+    text,
+  )
+    ? `/${text.slice(1)}`
+    : text;
 
-  const [cmd, ...rest] = text.slice(1).split(/\s+/);
+  if (!normalizedText.startsWith('/')) return { handled: false };
+
+  const [rawCmd, ...rest] = normalizedText.slice(1).split(/\s+/);
+  const cmd = rawCmd.toLowerCase();
   const arg = rest.join(' ');
 
   switch (cmd) {
@@ -246,6 +258,151 @@ export async function handleCommand(text, deps) {
     case 'q':
       exit();
       return { handled: true };
+
+    case 'name':
+    case 'rename':
+    case 'title': {
+      const raw = arg.trim();
+      if (!raw) {
+        const curName = session.name || log?.name || '';
+        const curTab = session.tabTitle || log?.tabTitle || (curName ? `davai-${curName}` : 'davai');
+        push({
+          type: 'info',
+          text: curName
+            ? `Session name: ${curName} (tab title: ${curTab})\nUsage: /name <session-name> · /name clear`
+            : `Session is unnamed (tab title: ${curTab})\nUsage: /name <session-name>`,
+        });
+        return { handled: true };
+      }
+      const shouldClear = /^(?:clear|--clear|none|off|reset)$/i.test(raw);
+      const target = shouldClear ? '' : raw;
+      const updated =
+        typeof session.setName === 'function'
+          ? session.setName(target, { source: 'operator' })
+          : typeof log?.setName === 'function'
+            ? log.setName(target, { source: 'operator' })
+            : {
+                name: target.replace(/^(?:davai|baffle)-/i, '').trim(),
+                tabTitle: target
+                  ? `davai-${target.replace(/^(?:davai|baffle)-/i, '').trim()}`
+                  : 'davai',
+              };
+      refresh();
+      push({
+        type: 'notice',
+        message: updated.name
+          ? `session named "${updated.name}" ${glyphs.arrow} tab title "${updated.tabTitle}"`
+          : 'cleared session name (tab title "davai")',
+      });
+      return { handled: true };
+    }
+
+    case 'status': {
+      const { formatThinkBudget } = await import('./budgets.js');
+      const curName = session.name || log?.name || '';
+      const curTab = session.tabTitle || log?.tabTitle || (curName ? `davai-${curName}` : 'davai');
+      const pct = ledger?.limit ? Math.round((ledger.tokens / ledger.limit) * 100) : 0;
+      const s = agent?.stats || {};
+      const lines = [
+        `Session ${log?.id || 'live'}${curName ? ` [${curTab}]` : ''} (${process.platform}/${process.arch})`,
+        `  model        ${cfg.provider}/${cfg.model.id}${cfg.model.effort ? ` (effort ${cfg.effort})` : ''}`,
+        `  budgets      think:${formatThinkBudget(cfg.thinkBudget)} · out:${formatTokens(cfg.maxTokens)}`,
+        `  context      ${formatTokens(ledger?.tokens || 0)} / ${formatTokens(ledger?.limit || cfg.contextLimit)} (${pct}%)`,
+        `  code mode    ${cfg.codeMode ? 'on' : 'off'} (${Object.keys(agent?.txState || {}).length} state key(s), ${agent?.txHistory?.length || 0} tx run(s))`,
+        `  yolo         ${cfg.yolo ? 'on' : 'off'}`,
+        `  turns / ops  ${s.turns || 0} turn(s) · ${s.ops || 0} op(s)`,
+        `  web ui       ${session.sidecar ? `${session.sidecar.baseUrl} (token active · /web copy | /web open | /web rotate)` : 'off (run /web start or launch with --web)'}`,
+        ...(session.bridgeLink
+          ? [`  e2ee bridge  ${session.bridgeLink.status?.()?.gpu || 'modal'} (${session.bridgeLink.baseURL || 'active'})`]
+          : []),
+        `  workspace    ${sandbox?.writeRoot || cfg.cwd}`,
+      ];
+      push({ type: 'info', text: lines.join('\n') });
+      return { handled: true };
+    }
+
+    case 'web': {
+      const sub = (rest[0] || 'status').toLowerCase();
+      if (sub === 'start' || (!session.sidecar && /^\d+$/.test(sub))) {
+        if (session.sidecar) {
+          push({ type: 'notice', message: `web UI already running ${glyphs.arrow} ${session.sidecar.url}` });
+          return { handled: true };
+        }
+        const reqPort = /^\d+$/.test(sub)
+          ? Number(sub)
+          : /^\d+$/.test(rest[1] || '')
+            ? Number(rest[1])
+            : cfg.web?.port ?? 7878;
+        const starter =
+          session.startSidecar ||
+          (await import('./start.js')).startSidecar.bind(null, session);
+        try {
+          const sidecar = await starter({ port: reqPort, host: cfg.web?.host || '127.0.0.1' });
+          push({
+            type: 'info',
+            text: [
+              `Web UI started on ${sidecar.baseUrl}`,
+              `  URL    ${sidecar.url}`,
+              `  Token  ${sidecar.token}`,
+              `  Commands: /web copy · /web open · /web rotate · /web stop`,
+            ].join('\n'),
+          });
+        } catch (err) {
+          push({ type: 'error', message: `could not start web UI: ${err.message}` });
+        }
+        return { handled: true };
+      }
+      if (!session.sidecar) {
+        push({
+          type: 'info',
+          text: 'web UI is not active — run `/web start [port]` here or launch with `davai --web`',
+        });
+        return { handled: true };
+      }
+      if (sub === 'stop') {
+        await session.sidecar.stop();
+        push({ type: 'notice', message: 'stopped web UI server and invalidated session token' });
+        return { handled: true };
+      }
+      if (sub === 'rotate') {
+        const nextToken = session.sidecar.rotateToken(rest[1]);
+        push({
+          type: 'info',
+          text: [
+            'Rotated web UI token and closed prior SSE streams:',
+            `  New URL    ${session.sidecar.url}`,
+            `  New Token  ${nextToken}`,
+          ].join('\n'),
+        });
+        return { handled: true };
+      }
+      if (sub === 'copy') {
+        try {
+          const { writeClipboard } = await import('../context/artifacts.js');
+          await writeClipboard(session.sidecar.url);
+          push({ type: 'notice', message: 'copied authenticated web UI URL to clipboard' });
+        } catch (err) {
+          push({ type: 'warning', message: err.message });
+        }
+        return { handled: true };
+      }
+      if (sub === 'open') {
+        const opener = session.openBrowserUrl || (await import('./start.js')).openBrowserUrl;
+        opener(session.sidecar.url);
+        push({ type: 'notice', message: `opened ${session.sidecar.baseUrl} in default browser` });
+        return { handled: true };
+      }
+      push({
+        type: 'info',
+        text: [
+          `Web UI Server (${session.sidecar.baseUrl})`,
+          `  Token     ${session.sidecar.token}`,
+          `  Auth URL  ${session.sidecar.url}`,
+          `  Commands  /web copy · /web open · /web rotate · /web stop`,
+        ].join('\n'),
+      });
+      return { handled: true };
+    }
 
     case 'model': {
       // --save additionally remembers the choice in settings.json. Without it a switch
@@ -330,13 +487,75 @@ export async function handleCommand(text, deps) {
       setPane('tps');
       return { handled: true };
 
-    case 'context':
+    case 'context': {
+      const sub = (rest[0] || '').toLowerCase();
+      if (sub === 'drop-pastes' || sub === 'clear-pastes') {
+        session.pastes?.items?.clear?.();
+        push({ type: 'notice', message: 'cleared stored multi-line paste buffer' });
+        return { handled: true };
+      }
       setPane('context');
       return { handled: true };
+    }
 
     case 'artifacts':
       setPane('artifacts');
       return { handled: true };
+
+    case 'copy': {
+      const items = session.artifacts?.items || [];
+      if (!items.length) {
+        push({ type: 'info', text: 'no artifacts captured in this session yet' });
+        return { handled: true };
+      }
+      const targetN = rest[0] ? Number.parseInt(rest[0], 10) : items[items.length - 1].n;
+      try {
+        const item = await session.artifacts.copy(targetN);
+        push({
+          type: 'notice',
+          message: `copied artifact #${item.n} (${item.lang}, ${item.lines} lines) to clipboard`,
+        });
+      } catch (err) {
+        push({ type: 'error', message: err.message });
+      }
+      return { handled: true };
+    }
+
+    case 'save': {
+      const items = session.artifacts?.items || [];
+      if (!items.length) {
+        push({ type: 'info', text: 'no artifacts captured in this session yet' });
+        return { handled: true };
+      }
+      let targetN = items[items.length - 1].n;
+      let destPath = arg.trim();
+      if (rest.length >= 2 && /^\d+$/.test(rest[0])) {
+        targetN = Number.parseInt(rest[0], 10);
+        destPath = arg.replace(/^\d+\s+/, '').trim();
+      } else if (rest.length === 1 && /^\d+$/.test(rest[0])) {
+        targetN = Number.parseInt(rest[0], 10);
+        destPath = '';
+      }
+      try {
+        if (!destPath) {
+          const { suggestName } = await import('../context/artifacts.js');
+          const found = session.artifacts.get(targetN);
+          if (!found) throw new Error(`no artifact #${targetN}`);
+          destPath = suggestName(found);
+        }
+        const saved = session.artifacts.save(targetN, destPath, {
+          sandbox: session.sandbox,
+          journal: session.journal,
+        });
+        push({
+          type: 'notice',
+          message: `saved artifact #${targetN} ${glyphs.arrow} ${saved.path} (${saved.bytes} bytes${saved.overwrote ? ', overwritten' : ''})`,
+        });
+      } catch (err) {
+        push({ type: 'error', message: err.message });
+      }
+      return { handled: true };
+    }
 
     case 'tx':
     case 'repl':
@@ -789,17 +1008,20 @@ export async function handleCommand(text, deps) {
     }
 
     case 'sessions': {
-      const rows = listSessions(cfg.home, 15);
+      const limit = Math.max(1, Math.min(50, Number.parseInt(rest[0], 10) || 15));
+      const rows = listSessions(cfg.home, limit);
       if (!rows.length) {
         push({ type: 'info', text: 'no sessions yet' });
         return { handled: true };
       }
       const lines = rows.map((s) => {
+        const cur = s.id === log?.id ? '*' : ' ';
         const t = s.totals || {};
         const cost = t.costUnknown ? 'n/a' : `${t.costEstimated ? '~' : ''}$${(t.cost || 0).toFixed(4)}`;
-        return `  ${s.id}  ${s.startedAt.slice(0, 19)}  ${s.model}  ${t.turns || 0}t ${t.ops || 0}ops  ${cost}`;
+        const tag = s.name ? `  [${s.tabTitle || `davai-${s.name}`}]` : '';
+        return `${cur} ${s.id}  ${s.startedAt.slice(0, 19)}  ${s.model}  ${t.turns || 0}t ${t.ops || 0}ops  ${cost}${tag}`;
       });
-      push({ type: 'info', text: ['Recent sessions', ...lines].join('\n') });
+      push({ type: 'info', text: ['Recent sessions (resume by id or name: davai --resume <id|name>)', ...lines].join('\n') });
       return { handled: true };
     }
 
@@ -1343,6 +1565,7 @@ export async function handleCommand(text, deps) {
         `  read-only dirs ${cfg.roDirs.length ? cfg.roDirs.join(', ') : '(none)'}`,
         `  .env loaded    ${cfg.envFiles.length ? cfg.envFiles.join(', ') : '(none)'}`,
         `  providers      ${describeKeys(cfg)}`,
+        `  session name   ${session.name || log?.name ? `${session.name || log.name} (${session.tabTitle || log.tabTitle})` : '(unnamed)'}${origin(cfg, 'DAVAI_SESSION_NAME')}`,
         `  session        ${log.id} ${glyphs.arrow} ${log.dir}`,
       ];
       push({ type: 'info', text: lines.join('\n') });

@@ -55,13 +55,13 @@ describe('the web client subscribes to what the bus publishes', () => {
   });
 
   it('listens for the bus-synthesised events too', () => {
-    for (const n of ['transcript', 'pane', 'session-changed', 'approval-resolved']) {
+    for (const n of ['transcript', 'pane', 'session-changed', 'session-name', 'approval-resolved']) {
       expect(subscribed.has(n), `${n} is published by the bus but not subscribed`).toBe(true);
     }
   });
 
   it('does not subscribe to names nothing publishes', () => {
-    const extra = ['transcript', 'pane', 'session-changed', 'approval-resolved'];
+    const extra = ['transcript', 'pane', 'session-changed', 'session-name', 'approval-resolved'];
     const dead = [...subscribed].filter((n) => !EVENTS.includes(n) && !extra.includes(n));
     expect(dead, 'subscribed in the browser but never published').toEqual([]);
   });

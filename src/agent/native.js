@@ -35,6 +35,7 @@ const OP_NAMES = new Set([
   'move',
   'tx',
   'shell',
+  'session.name',
 ]);
 const PAYLOAD_OPEN = /^--davai:([A-Za-z0-9_-]+)--[ \t]*$/;
 const PAYLOAD_CLOSE = /^--davai:end--[ \t]*$/;

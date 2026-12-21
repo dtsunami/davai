@@ -232,6 +232,10 @@ export function planBatch(ops, ctx) {
           return;
         }
 
+        case 'session.name': {
+          return;
+        }
+
         default:
           return fail(i, op, `unhandled op "${op.op}"`);
       }

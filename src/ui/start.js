@@ -2,14 +2,31 @@
  * TUI entry. Kept separate from App.jsx so bin/davai.js can import it lazily —
  * React and Ink cost ~100ms to load, which headless mode should not pay.
  */
+import { spawn } from 'node:child_process';
 import { createSession } from '../session/bootstrap.js';
 import { prepareTerminal, glyphs, formatTokens } from './theme.js';
 import { registerJsx } from './jsx-register.js';
 import { writeClipboard } from '../context/artifacts.js';
 
+export function openBrowserUrl(target) {
+  if (!target) return;
+  if (process.platform === 'win32') {
+    spawn('cmd', ['/c', 'start', '', target], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    }).unref();
+  } else if (process.platform === 'darwin') {
+    spawn('open', [target], { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    spawn('xdg-open', [target], { detached: true, stdio: 'ignore' }).unref();
+  }
+}
+
 export async function startTui({
   input,
   cwd,
+  name,
   overrides,
   resume,
   acceptStalePrompts,
@@ -25,9 +42,20 @@ export async function startTui({
     import('./App.jsx'),
   ]);
 
-  const session = await createSession({ cwd, overrides, resume, acceptStalePrompts });
+  const session = await createSession({ cwd, name, overrides, resume, acceptStalePrompts });
   if (bridgeLink) session.bridgeLink = bridgeLink;
+  session.startSidecar = (opts = {}) => startSidecar(session, opts);
+  session.openBrowserUrl = openBrowserUrl;
   const { log } = session;
+
+  const writeOscTabTitle = (title) => {
+    if (process.stdout.isTTY) {
+      const safeTitle = String(title || 'davai').replace(/\p{Cc}+/gu, '');
+      process.stdout.write(`\x1b]0;${safeTitle}\x07`);
+    }
+  };
+  writeOscTabTitle(session.tabTitle);
+  const unsubTabTitle = session.onNameChange?.(({ tabTitle }) => writeOscTabTitle(tabTitle));
 
   // Started before Ink renders, so a failed bind is a plain error rather than something
   // scribbled over a live frame.
@@ -46,6 +74,13 @@ export async function startTui({
     } catch {
       // No clipboard helper (pbcopy / wl-copy / xclip / clip.exe) on this box. The
       // banner line still shows the URL, so this degrades to manual copy.
+    }
+    if (web?.open) {
+      try {
+        openBrowserUrl(sidecar.url);
+      } catch {
+        /* browser opener optional */
+      }
     }
   }
 
@@ -94,12 +129,14 @@ export async function startTui({
   try {
     await instance.waitUntilExit();
   } finally {
+    unsubTabTitle?.();
     resetTerminalModes();
     process.off('SIGTERM', onSignal);
     process.off('SIGHUP', onSignal);
     process.off('uncaughtException', onUncaught);
     process.off('unhandledRejection', onUnhandledRejection);
-    if (sidecar) await sidecar.stop();
+    if (session.sidecar) await session.sidecar.stop();
+    else if (sidecar) await sidecar.stop();
     if (!log.meta.endedAt) log.close('exit');
   }
 
@@ -130,7 +167,8 @@ export async function startTui({
  * message typed in the browser takes the identical path through steering, commands,
  * pastes and image refs.
  */
-async function startSidecar(session, web) {
+export async function startSidecar(session, web = {}) {
+  if (session.sidecar) return session.sidecar;
   const [{ SessionBus }, { createWebServer }, { createDispatcher }] = await Promise.all([
     import('../session/bus.js'),
     import('../server/http.js'),
@@ -160,22 +198,52 @@ async function startSidecar(session, web) {
   // Flags over config over defaults. cfg.web carries the DAVAI_WEB* values; `web` is
   // whatever the command line asked for, and an explicit flag always wins.
   const conf = session.cfg.web || {};
-  const server = await createWebServer({
-    session,
-    bus,
-    submit,
-    port: web.port ?? conf.port ?? 7878,
-    host: web.host || conf.host || '127.0.0.1',
-    token: conf.token,
-  }).listen();
+  let server;
+  try {
+    server = await createWebServer({
+      session,
+      bus,
+      submit,
+      port: web.port ?? conf.port ?? 7878,
+      host: web.host || conf.host || '127.0.0.1',
+      token: web.token ?? conf.token,
+    }).listen();
+  } catch (err) {
+    bus.detach();
+    if (session.bus === bus) delete session.bus;
+    throw err;
+  }
 
-  return {
-    url: server.url(),
+  let stopped = false;
+  const handle = {
+    server,
+    bus,
+    get url() {
+      return server.url();
+    },
+    get baseUrl() {
+      return server.baseUrl();
+    },
+    get token() {
+      return server.token;
+    },
+    get port() {
+      return server.port;
+    },
+    rotateToken(nextToken) {
+      return server.rotateToken(nextToken);
+    },
     async stop() {
+      if (stopped) return;
+      stopped = true;
       await server.close();
       bus.detach();
+      if (session.sidecar === handle) session.sidecar = null;
+      if (session.bus === bus) delete session.bus;
     },
   };
+  session.sidecar = handle;
+  return handle;
 }
 
 function banner(session, sidecar, urlCopied) {
@@ -189,6 +257,7 @@ function banner(session, sidecar, urlCopied) {
   w(
     cyan('  davai') +
       dim('  agentic repl') +
+      (session.name ? cyan(`  ${glyphs.bullet} ${session.tabTitle}`) : '') +
       (cfg.codeMode ? mag(`  ${glyphs.bullet} code mode (tx)`) : ''),
   );
   w(

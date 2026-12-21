@@ -22,8 +22,8 @@ import { Agent } from '../agent/loop.js';
 import { SudoAuth, SUDO_TTL_MS } from '../agent/askpass.js';
 import { buildGrounding } from '../agent/grounding.js';
 import { buildSystemPrompt } from '../agent/prompt.js';
-import { SessionLog, pruneSessions } from './log.js';
-import { findSession, restoreLedger, restoreTxSession } from './resume.js';
+import { SessionLog, formatTabTitle, normalizeSessionName, pruneSessions } from './log.js';
+import { findSession, readSessionName, restoreLedger, restoreTxSession } from './resume.js';
 import { drainPendingPrompts } from './promptedit.js';
 import { sendBridgeControl } from '../ui/budgets.js';
 import { checkForks, describeStale, describeUnstamped } from '../agent/promptfork.js';
@@ -79,10 +79,19 @@ export async function createSession(opts = {}) {
   ensureHome(cfg);
   pruneSessions(cfg.home, prior ? { except: prior.dir } : {});
 
+  const initialName = normalizeSessionName(
+    opts.name ?? cfg.sessionName ?? (prior ? readSessionName(prior) : '') ?? '',
+  );
+
   // Open the session log and flight recorder *before* network metadata calls (`refineModel`)
   // or filesystem/git walks (`buildGrounding`), so a startup hang on a dead endpoint or a
   // slow drive still leaves a breadcrumb trail on disk.
-  const log = new SessionLog({ home: cfg.home, cfg, resumedFrom: prior?.id });
+  const log = new SessionLog({
+    home: cfg.home,
+    cfg,
+    resumedFrom: prior?.id,
+    name: initialName,
+  });
   const journal = new Journal({ dir: log.dir });
 
   // The registry is a seed; ask the provider for this model's real limits before we
@@ -138,6 +147,34 @@ export async function createSession(opts = {}) {
   const provider = createProvider(cfg);
   const makeProvider = (model, extra = {}) => createProvider(cfg, { model, ...extra });
 
+  const nameListeners = new Set();
+  let session = null;
+
+  const setSessionName = (rawName, { source = 'operator', silent = false } = {}) => {
+    const updated =
+      typeof log.setName === 'function'
+        ? log.setName(rawName, { source, silent })
+        : {
+            name: normalizeSessionName(rawName),
+            tabTitle: formatTabTitle(rawName),
+            source,
+          };
+    if (session?.cfg) {
+      session.cfg.sessionName = updated.name || undefined;
+    }
+    const payload = { name: updated.name, tabTitle: updated.tabTitle, source };
+    for (const fn of nameListeners) {
+      try {
+        fn(payload);
+      } catch {
+        /* listener errors must not break rename */
+      }
+    }
+    session?.bus?.publish?.('session-name', payload);
+    session?.bus?.publish?.('session-changed', null);
+    return payload;
+  };
+
   const agent = new Agent({
     cfg,
     provider,
@@ -147,13 +184,28 @@ export async function createSession(opts = {}) {
     journal,
     artifacts: new Artifacts(),
     log,
+    setSessionName,
     ...(restoredTx ? { txState: restoredTx.state, txHistory: restoredTx.history } : {}),
     // In memory only, for this process. Headless gets one too: its approvals never carry
     // a password, so sudo commands fail fast exactly as before, with a note saying why.
     sudo: new SudoAuth({ ttlMs: cfg.sudoTtlMs ?? SUDO_TTL_MS }),
   });
 
-  const session = {
+  session = {
+    get id() {
+      return log.id;
+    },
+    get name() {
+      return log.name || '';
+    },
+    get tabTitle() {
+      return log.tabTitle || formatTabTitle(log.name || '');
+    },
+    setName: setSessionName,
+    onNameChange(fn) {
+      nameListeners.add(fn);
+      return () => nameListeners.delete(fn);
+    },
     cfg,
     agent,
     ledger,

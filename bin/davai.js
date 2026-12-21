@@ -31,11 +31,15 @@ OPTIONS
       --max-tokens <n>   max output tokens per turn (e.g. 16384, 65536)
   -C, --cwd <dir>        run against a different working directory
       --web              also serve the session over http (default localhost:7878)
+      --web-key <token>  set explicit web access token (default: random token per boot; or DAVAI_WEB_TOKEN)
+      --open             auto-open the web UI in default browser (implies --web)
+      --copy-url         copy the authenticated web URL to clipboard on launch (implies --web)
       --port <n>         port for --web; 0 picks a free one
       --host <addr>      bind address for --web; refuses to combine with --yolo
+      --name <name>      name session & terminal/browser tab as davai-<name> (also /name <name>)
       --models [prov]    list models the provider actually serves
       --sessions         list recent sessions
-      --resume [id]      rebuild context from a past session; id may be a prefix
+      --resume [id]      rebuild context from a past session; id or session name/prefix
       --config           show resolved configuration
       --baffle [url]     connect to an active baffle serve E2EE Modal open-weights bridge
       --modal [args...]  provision or attach to a Linux davai session on Modal
@@ -133,11 +137,38 @@ export function parseArgs(argv) {
         out.port = Number(v);
         break;
       }
+      case '--open':
+        out.webOpen = true;
+        out.web = true;
+        break;
+      case '--copy-url':
+        out.copyWebUrl = true;
+        out.web = true;
+        break;
+      case '--web-key': {
+        const k = next();
+        if (!k || k.startsWith('--')) {
+          throw new UsageError('--web-key requires a non-empty token value');
+        }
+        out.webKey = k;
+        out.overrides.DAVAI_WEB_TOKEN = k;
+        out.web = true;
+        break;
+      }
       case '--host':
         out.host = next();
         break;
       case '--web-host':
         throw new UsageError('--web-host is now --host');
+      case '--name': {
+        const nm = next();
+        if (!nm || nm.startsWith('--')) {
+          throw new UsageError('--name requires a session name');
+        }
+        out.name = nm;
+        out.overrides.DAVAI_SESSION_NAME = nm;
+        break;
+      }
       case '--models':
         out.listModels = true;
         if (argv[i + 1] && !argv[i + 1].startsWith('-')) out.overrides.DAVAI_PROVIDER = next();
@@ -211,8 +242,9 @@ async function main() {
     }
     for (const s of rows) {
       const t = s.totals || {};
+      const tag = s.name ? `[${s.tabTitle || `davai-${s.name}`}] ` : '';
       process.stdout.write(
-        `${s.id}  ${s.startedAt}  ${s.model}  ${t.turns || 0} turns  $${(t.cost || 0).toFixed(4)}  ${s.cwd}\n`,
+        `${s.id}  ${s.startedAt}  ${s.model}  ${t.turns || 0} turns  $${(t.cost || 0).toFixed(4)}  ${tag}${s.cwd}\n`,
       );
     }
     return 0;
@@ -263,6 +295,7 @@ async function main() {
       json: args.json,
       yes: args.yes,
       cwd: args.cwd,
+      name: args.name,
       overrides: args.overrides,
       resume: args.resume,
       acceptStalePrompts: args.acceptStalePrompts,
@@ -275,11 +308,18 @@ async function main() {
   // the defaults, resolved in startTui, which is the only place that has read the .env.
   const web =
     args.web || args.port !== undefined || args.host !== undefined
-      ? { port: args.port, host: args.host }
+      ? {
+          port: args.port,
+          host: args.host,
+          ...(args.webKey ? { token: args.webKey } : {}),
+          ...(args.webOpen ? { open: true } : {}),
+          ...(args.copyWebUrl ? { copyUrl: true } : {}),
+        }
       : null;
   return startTui({
     input,
     cwd: args.cwd,
+    name: args.name,
     overrides: args.overrides,
     resume: args.resume,
     acceptStalePrompts: args.acceptStalePrompts,

@@ -540,3 +540,40 @@ describe('restoreLedger', () => {
     expect(degenLedger.segments.map((s) => s.type)).toEqual(['user']);
   });
 });
+
+describe('named sessions (SessionLog.setName, readSessionName, findSession by name)', () => {
+  it('persists session name & davai-<name> tabTitle in meta.json + transcript and resolves by name on resume', async () => {
+    const { SessionLog } = await import('../src/session/log.js');
+    const { readSessionName } = await import('../src/session/resume.js');
+
+    const cfg = {
+      cwd: '/proj',
+      provider: 'anthropic',
+      model: { id: 'claude-opus-5' },
+      effort: 'high',
+      roDirs: [],
+    };
+    const log1 = new SessionLog({ home, cfg, id: '1111111111', name: 'davai-initial-tab' });
+    expect(log1.name).toBe('initial-tab');
+    expect(log1.tabTitle).toBe('davai-initial-tab');
+
+    const renamed = log1.setName('auth-fix', { source: 'agent' });
+    expect(renamed).toEqual({ name: 'auth-fix', tabTitle: 'davai-auth-fix', source: 'agent' });
+    log1.close('exit');
+
+    const metaOnDisk = JSON.parse(fs.readFileSync(path.join(log1.dir, 'meta.json'), 'utf8'));
+    expect(metaOnDisk.name).toBe('auth-fix');
+    expect(metaOnDisk.tabTitle).toBe('davai-auth-fix');
+    expect(readSessionName({ dir: log1.dir, name: metaOnDisk.name })).toBe('auth-fix');
+
+    expect(findSession(home, 'auth-fix')?.id).toBe('1111111111');
+    expect(findSession(home, 'davai-auth-fix')?.id).toBe('1111111111');
+    expect(findSession(home, 'auth-')?.id).toBe('1111111111');
+
+    // Ambiguous name prefixes reject cleanly when two distinct named sessions share the prefix
+    const log2 = new SessionLog({ home, cfg, id: '2222222222', name: 'auth-oauth' });
+    log2.close('exit');
+    expect(() => findSession(home, 'auth-')).toThrow(/ambiguous/);
+    expect(findSession(home, 'auth-oauth')?.id).toBe('2222222222');
+  });
+});

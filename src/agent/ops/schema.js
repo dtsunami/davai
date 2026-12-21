@@ -20,16 +20,81 @@ export const OPS = {
   move: { mutating: true, required: ['from', 'to'], optional: ['overwrite'] },
   tx: { mutating: true, required: ['code'], optional: ['description'], codeModeOnly: true },
   shell: { mutating: true, required: ['cmd'], optional: ['cwd'], needsApproval: true },
+  'session.name': { mutating: true, required: ['name'], optional: [] },
 };
 
 export const OP_NAMES = Object.keys(OPS);
 
-/** Aliases we accept so a model using the original repl_agent.md spelling still works. */
+export const OP_ALIASES = {
+  bash: 'shell',
+  execute_bash: 'shell',
+  run_command: 'shell',
+  exec_command: 'shell',
+  read_file: 'read',
+  view_file: 'read',
+  write_file: 'write',
+  create_file: 'write',
+  edit: 'replace',
+  edit_file: 'replace',
+  str_replace: 'replace',
+  replace_in_file: 'replace',
+  list_dir: 'list',
+  list_directory: 'list',
+  ls: 'list',
+  name_session: 'session.name',
+  rename_session: 'session.name',
+};
+
+/**
+ * Aliases we accept so a model using the original repl_agent.md spelling or cross-harness
+ * habits (Claude Code, Codex, Qwen, Pi, Baffle) works without wasting a repair round-trip.
+ */
 const FIELD_ALIASES = {
   text: 'pattern', // grep/glob used "text" for the pattern in the original spec
+  query: 'pattern',
   command: 'cmd',
+  script: 'cmd',
   src: 'from',
+  source: 'from',
   dest: 'to',
+  destination: 'to',
+  title: 'name',
+  file_path: 'path',
+  filePath: 'path',
+  filename: 'path',
+  file: 'path',
+  absolute_path: 'path',
+  directory: 'path',
+  dir: 'path',
+  content: 'text',
+  contents: 'text',
+  data: 'text',
+  old_string: 'old',
+  old_str: 'old',
+  oldText: 'old',
+  old_text: 'old',
+  new_string: 'new',
+  new_str: 'new',
+  newText: 'new',
+  new_text: 'new',
+  replace_all: 'all',
+  replaceAll: 'all',
+  limit: 'max',
+  max_results: 'max',
+  workdir: 'cwd',
+};
+
+const HUNK_ALIASES = {
+  old_string: 'old',
+  old_str: 'old',
+  oldText: 'old',
+  old_text: 'old',
+  new_string: 'new',
+  new_str: 'new',
+  newText: 'new',
+  new_text: 'new',
+  replace_all: 'all',
+  replaceAll: 'all',
 };
 
 export class OpError extends Error {
@@ -50,24 +115,37 @@ export function normalizeOp(raw, index) {
     throw new OpError(index, 'each op must be a JSON object');
   }
 
-  let op = raw.op;
+  let op = typeof raw.op === 'string' ? raw.op.trim() : raw.op;
+  if (typeof op === 'string' && !OPS[op] && OP_ALIASES[op.toLowerCase()]) {
+    op = OP_ALIASES[op.toLowerCase()];
+  }
   let rest = { ...raw };
   delete rest.op;
 
   // Shorthand: {"read": "/path", "lines": [1,20]} -> {op:"read", path:"/path", ...}
   if (!op) {
-    const key = OP_NAMES.find((n) => n in raw);
+    const key =
+      OP_NAMES.find((n) => n in raw) ||
+      Object.keys(raw).find((k) => OP_ALIASES[k.toLowerCase()]);
     if (!key) {
       throw new OpError(
         index,
         `no recognized op. Expected an "op" field, one of: ${OP_NAMES.join(', ')}`,
       );
     }
-    op = key;
+    op = OPS[key] ? key : OP_ALIASES[key.toLowerCase()];
     rest = { ...raw };
     delete rest[key];
     const primary =
-      op === 'move' ? 'from' : op === 'shell' ? 'cmd' : op === 'tx' ? 'code' : 'path';
+      op === 'move'
+        ? 'from'
+        : op === 'shell'
+          ? 'cmd'
+          : op === 'tx'
+            ? 'code'
+            : op === 'session.name'
+              ? 'name'
+              : 'path';
     rest[primary] = raw[key];
   }
 
@@ -79,20 +157,79 @@ export function normalizeOp(raw, index) {
   const allowed = new Set([...spec.required, ...spec.optional]);
   const out = { op };
 
+  const expectedSignature = [
+    ...spec.required.map((f) => `${f} (required)`),
+    ...spec.optional.map((f) => `${f} (optional)`),
+  ].join(', ');
+
+  // Support offset/limit or start_line/end_line pairs on `read` when `lines` is omitted.
+  if (
+    op === 'read' &&
+    rest.lines === undefined &&
+    (rest.offset !== undefined ||
+      rest.start_line !== undefined ||
+      rest.end_line !== undefined ||
+      rest.limit !== undefined ||
+      rest.max_lines !== undefined)
+  ) {
+    const startRaw = rest.offset ?? rest.start_line ?? 1;
+    const start = typeof startRaw === 'string' && /^\d+$/.test(startRaw) ? Number(startRaw) : startRaw;
+    const endRaw = rest.end_line;
+    const limRaw = rest.limit ?? rest.max_lines;
+    const lim = typeof limRaw === 'string' && /^\d+$/.test(limRaw) ? Number(limRaw) : limRaw;
+    const end =
+      endRaw !== undefined
+        ? typeof endRaw === 'string' && /^\d+$/.test(endRaw)
+          ? Number(endRaw)
+          : endRaw
+        : Number.isInteger(start) && Number.isInteger(lim) && lim > 0
+          ? start + lim - 1
+          : Number.isInteger(start)
+            ? start + 1999
+            : undefined;
+    if (start !== undefined && end !== undefined) {
+      rest.lines = [start, end];
+      delete rest.offset;
+      delete rest.start_line;
+      delete rest.end_line;
+      delete rest.limit;
+      delete rest.max_lines;
+    }
+  }
+
   for (const [k, v] of Object.entries(rest)) {
-    const key = allowed.has(k) ? k : (FIELD_ALIASES[k] && allowed.has(FIELD_ALIASES[k]) ? FIELD_ALIASES[k] : k);
-    if (!allowed.has(key)) {
+    const mapped = !allowed.has(k) && FIELD_ALIASES[k] && allowed.has(FIELD_ALIASES[k]) ? FIELD_ALIASES[k] : k;
+    if (!allowed.has(mapped)) {
       throw new OpError(
         index,
-        `op "${op}" has no field "${k}". Allowed: ${[...allowed].join(', ')}`,
+        `op "${op}" has no field "${k}". ${op} takes: ${expectedSignature} (allowed: ${[...allowed].join(', ')})`,
       );
     }
-    out[key] = v;
+    // Canonical field takes precedence if both canonical and alias were supplied.
+    if (mapped !== k && rest[mapped] !== undefined) continue;
+    out[mapped] = v;
+  }
+
+  if (op === 'replace' && Array.isArray(out.edits)) {
+    out.edits = out.edits.map((h) => {
+      if (!h || typeof h !== 'object' || Array.isArray(h)) return h;
+      const nh = {};
+      for (const [hk, hv] of Object.entries(h)) {
+        const target =
+          !['old', 'new', 'all', 'regex'].includes(hk) && HUNK_ALIASES[hk] ? HUNK_ALIASES[hk] : hk;
+        if (target !== hk && h[target] !== undefined) continue;
+        nh[target] = hv;
+      }
+      return nh;
+    });
   }
 
   for (const req of spec.required) {
     if (out[req] === undefined || out[req] === null) {
-      throw new OpError(index, `op "${op}" is missing required field "${req}"`);
+      throw new OpError(
+        index,
+        `op "${op}" is missing required field "${req}". ${op} takes: ${expectedSignature}`,
+      );
     }
   }
 
@@ -121,6 +258,7 @@ function validateTypes(o, index) {
     'cwd',
     'code',
     'description',
+    'name',
   ]) {
     if (o[f] !== undefined && !str(o[f])) bad(`"${f}" must be a string`);
   }
@@ -151,8 +289,12 @@ function validateTypes(o, index) {
       bad('specify either "old"/"new" or "edits", not both');
     }
     if (!hasEdits) {
-      if (o.old === undefined || o.old === null) bad('missing required field "old" (or "edits")');
-      if (o.new === undefined || o.new === null) bad('missing required field "new" (or "edits")');
+      if (o.old === undefined || o.old === null) {
+        bad('missing required field "old" (or "edits"). replace takes: path (required), old + new or edits (required), all (optional), regex (optional)');
+      }
+      if (o.new === undefined || o.new === null) {
+        bad('missing required field "new" (or "edits"). replace takes: path (required), old + new or edits (required), all (optional), regex (optional)');
+      }
       if (o.old === '') bad('"old" must not be empty');
     } else {
       if (!Array.isArray(o.edits) || o.edits.length === 0) {

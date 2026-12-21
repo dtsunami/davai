@@ -46,6 +46,7 @@ Every payload block you open must be referenced by an op and closed with
 | `delete` | `path`, `recursive`? | directories need `"recursive": true` |
 | `move` | `from`, `to`, `overwrite`? | rename or relocate |
 | `shell` | `cmd`, `cwd`? | pauses for human approval; use sparingly |
+| `session.name` | `name` | sets session & TUI/web tab title to `davai-<name>` |
 
 ## Rules
 

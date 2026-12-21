@@ -11,13 +11,47 @@ const MAX_BYTES = 200_000;
 const MAX_MATCHES = 200;
 const MAX_ENTRIES = 500;
 
-function truncate(text, limit = MAX_BYTES) {
+const countLines = (s) => (s === '' ? 0 : s.split('\n').length - (s.endsWith('\n') ? 1 : 0));
+
+/**
+ * Cut `text` to about `limit` chars, keeping 1/3 head and 2/3 tail on line boundaries
+ * so both initial header/setup errors and trailing summaries survive.
+ */
+export function truncateMiddle(text, limit = MAX_BYTES, fullPath = '') {
   if (text.length <= limit) return { text, truncated: false };
+  const headBudget = Math.floor(limit / 3);
+  const tailBudget = limit - headBudget;
+  let headEnd = text.lastIndexOf('\n', headBudget);
+  if (headEnd < headBudget / 2) headEnd = headBudget;
+  else headEnd += 1;
+  let tailStart = text.indexOf('\n', text.length - tailBudget);
+  if (tailStart === -1 || tailStart - (text.length - tailBudget) > tailBudget / 2) {
+    tailStart = text.length - tailBudget;
+  } else {
+    tailStart += 1;
+  }
+  const head = text.slice(0, headEnd);
+  const tail = text.slice(tailStart);
+  const totalLines = countLines(text);
+  const firstOmitted = countLines(head) + (head.endsWith('\n') || head === '' ? 1 : 0);
+  const lastOmitted =
+    totalLines - countLines(tail) + (tail.startsWith('\n') ? 0 : text[tailStart - 1] === '\n' ? 0 : 1);
+  const omittedChars = tailStart - headEnd;
+  const where = fullPath
+    ? ` Full output (${totalLines} lines): ${fullPath} — inspect with read lines: [START, END] or grep.`
+    : '';
+  const marker =
+    `${head.endsWith('\n') ? '' : '\n'}` +
+    `[... ${omittedChars} chars omitted (lines ${firstOmitted}-${Math.max(firstOmitted, lastOmitted)} of ${totalLines}).${where} ...]\n`;
   return {
-    text: text.slice(0, limit),
+    text: head + marker + tail,
     truncated: true,
-    note: `output truncated at ${limit} bytes (${text.length} total)`,
+    note: `output middle-truncated to ${limit} chars (${text.length} total, ${omittedChars} omitted)`,
   };
+}
+
+function truncate(text, limit = MAX_BYTES) {
+  return truncateMiddle(text, limit);
 }
 
 function isProbablyBinary(buf) {

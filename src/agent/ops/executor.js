@@ -60,6 +60,25 @@ export async function executeBatch(ops, ctx) {
         const { entries, result } = opTx(op, ctx);
         applied.push(...entries);
         results.push({ index: i, op: 'tx', ok: true, result });
+      } else if (op.op === 'session.name') {
+        const cleanRaw = String(op.name ?? '').replace(/[\r\n\t]+/g, ' ').trim();
+        const shouldClear = !cleanRaw || /^(?:clear|--clear|none|off|reset)$/i.test(cleanRaw);
+        const target = shouldClear ? '' : cleanRaw;
+        const updated =
+          typeof ctx.setSessionName === 'function'
+            ? ctx.setSessionName(target, { source: 'agent' })
+            : {
+                name: target.replace(/^(?:davai|baffle)-/i, '').trim(),
+                tabTitle: target
+                  ? `davai-${target.replace(/^(?:davai|baffle)-/i, '').trim()}`
+                  : 'davai',
+              };
+        results.push({
+          index: i,
+          op: 'session.name',
+          ok: true,
+          result: { name: updated.name, tabTitle: updated.tabTitle },
+        });
       } else {
         const { entry, result } = WRITERS[op.op](op, ctx);
         applied.push(entry);
@@ -394,12 +413,17 @@ function summarize(op, r) {
       return (
         `${r.path} ${r.action} (${r.occurrences}x` +
         (r.hunks ? ` across ${r.hunks} hunks` : '') +
-        `, ${r.delta >= 0 ? '+' : ''}${r.delta} lines)`
+        `, ${r.delta >= 0 ? '+' : ''}${r.delta} lines)` +
+        (r.snippet ? `\n${r.snippet}` : '')
       );
     case 'delete':
       return `${r.path} ${r.action} (${r.type})`;
     case 'move':
       return `${r.from} -> ${r.to} ${r.action}${r.note ? ` (${r.note})` : ''}`;
+    case 'session.name':
+      return r.name
+        ? `session named "${r.name}" (tab title: ${r.tabTitle})`
+        : `session name cleared (tab title: ${r.tabTitle || 'davai'})`;
     case 'tx': {
       const head =
         `${r.changes.length} file(s) changed (${r.opsCount} fs ops)` +

@@ -1706,6 +1706,7 @@ export class Agent extends EventEmitter {
       shellTimeout: this.cfg.shellTimeout,
       codeMode: Boolean(this.cfg?.codeMode),
       txState: this.txState,
+      setSessionName: this.setSessionName,
       signal: this.controller.signal,
       approve: (op, index, extra) => this.#requestApproval(op, index, extra),
       sudo: this.sudo,

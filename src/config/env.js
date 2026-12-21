@@ -509,6 +509,7 @@ export function loadConfig(opts = {}) {
     // Auto-approve shell ops. Deliberately not a persisted setting (see settings.js):
     // it lives for one run, or for one `/yolo` toggle, and never outlives the session.
     yolo: bool(merged.DAVAI_YOLO, false),
+    sessionName: (merged.DAVAI_SESSION_NAME ?? merged.BAFFLE_SESSION_NAME)?.trim() || undefined,
     // The web sidecar. `enabled` only says the operator wants it by default; the flags
     // still win, and the bind is checked against yolo in server/auth.js regardless of
     // which one asked for it.
@@ -518,7 +519,7 @@ export function loadConfig(opts = {}) {
       host: (merged.DAVAI_WEB_HOST || '127.0.0.1').trim(),
       // A fixed token makes a bookmark survive a restart. Absent, one is minted per run,
       // which is the safer default and why this is opt-in.
-      token: merged.DAVAI_WEB_TOKEN?.trim() || undefined,
+      token: (merged.DAVAI_WEB_TOKEN ?? merged.DAVAI_WEB_KEY)?.trim() || undefined,
     },
     keys,
     keyOrigins,

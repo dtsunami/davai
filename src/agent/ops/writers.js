@@ -114,6 +114,123 @@ export function simulateReplace(content, op, relPath) {
   return { updated: current, occurrences: totalOccurrences, hunks: hunks.length };
 }
 
+const MAX_DIFF_SNIPPET_CHARS = 3_000;
+
+/**
+ * Build a compact line-numbered context diff (`-` old, `+` new, ` ` 1-2 surrounding lines)
+ * between `original` and `updated` so the model sees exact post-edit indentation and line
+ * numbers without needing a follow-up verification `read` turn.
+ */
+export function buildEditSnippet(original, updated, maxChars = MAX_DIFF_SNIPPET_CHARS) {
+  if (original === updated) return '';
+  const oldLines = original.replace(/\r\n/g, '\n').split('\n');
+  const newLines = updated.replace(/\r\n/g, '\n').split('\n');
+
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) prefix++;
+
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (oldEnd >= prefix && newEnd >= prefix && oldLines[oldEnd] === newLines[newEnd]) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  // Compute changed intervals inside [prefix .. max(oldEnd, newEnd)] by greedy resync
+  // on 2+ consecutive identical lines so multi-hunk edits far apart don't dump 500 unchanged lines.
+  const CONTEXT = 2;
+  const padWidth = String(Math.max(oldLines.length, newLines.length)).length;
+  const fmtNum = (n) => String(n).padStart(padWidth, ' ');
+
+  const chunks = [];
+  let oi = prefix;
+  let ni = prefix;
+
+  while (oi <= oldEnd || ni <= newEnd) {
+    // Skip any identical run between hunks
+    while (oi <= oldEnd && ni <= newEnd && oldLines[oi] === newLines[ni]) {
+      oi++;
+      ni++;
+    }
+    if (oi > oldEnd && ni > newEnd) break;
+
+    const hunkOldStart = oi;
+    const hunkNewStart = ni;
+
+    // Advance until we find a >=3-line sync anchor within a bounded lookahead window, or reach the end
+    let synced = false;
+    while (oi <= oldEnd || ni <= newEnd) {
+      if (
+        oi <= oldEnd &&
+        ni <= newEnd &&
+        oldLines[oi] === newLines[ni] &&
+        (oi + 1 > oldEnd || ni + 1 > newEnd || oldLines[oi + 1] === newLines[ni + 1]) &&
+        (oi + 2 > oldEnd || ni + 2 > newEnd || oldLines[oi + 2] === newLines[ni + 2]) &&
+        (oi > hunkOldStart || ni > hunkNewStart)
+      ) {
+        synced = true;
+        break;
+      }
+      // Look ahead up to 24 lines in newLines or oldLines for a 2-line anchor
+      let foundAnchor = false;
+      const maxLook = 24;
+      for (let d = 1; d <= maxLook && !foundAnchor; d++) {
+        if (
+          ni + d <= newEnd &&
+          oi <= oldEnd &&
+          oldLines[oi] === newLines[ni + d] &&
+          (oi + 1 > oldEnd || ni + d + 1 > newEnd || oldLines[oi + 1] === newLines[ni + d + 1])
+        ) {
+          ni += d;
+          foundAnchor = true;
+          synced = true;
+        } else if (
+          oi + d <= oldEnd &&
+          ni <= newEnd &&
+          oldLines[oi + d] === newLines[ni] &&
+          (oi + d + 1 > oldEnd || ni + 1 > newEnd || oldLines[oi + d + 1] === newLines[ni + 1])
+        ) {
+          oi += d;
+          foundAnchor = true;
+          synced = true;
+        }
+      }
+      if (synced) break;
+      if (oi <= oldEnd) oi++;
+      if (ni <= newEnd) ni++;
+    }
+
+    const hunkOldEnd = synced ? oi - 1 : oldEnd;
+    const hunkNewEnd = synced ? ni - 1 : newEnd;
+
+    const lines = [];
+    const ctxBeforeStart = Math.max(0, hunkNewStart - CONTEXT);
+    for (let c = ctxBeforeStart; c < hunkNewStart; c++) {
+      lines.push(`  ${fmtNum(c + 1)} | ${newLines[c]}`);
+    }
+    for (let o = hunkOldStart; o <= hunkOldEnd; o++) {
+      lines.push(`- ${fmtNum(o + 1)} | ${oldLines[o]}`);
+    }
+    for (let n = hunkNewStart; n <= hunkNewEnd; n++) {
+      lines.push(`+ ${fmtNum(n + 1)} | ${newLines[n]}`);
+    }
+    const ctxAfterEnd = Math.min(newLines.length - 1, hunkNewEnd + CONTEXT);
+    for (let c = hunkNewEnd + 1; c <= ctxAfterEnd; c++) {
+      lines.push(`  ${fmtNum(c + 1)} | ${newLines[c]}`);
+    }
+    chunks.push(lines.join('\n'));
+
+    if (!synced) break;
+  }
+
+  const joined = chunks.join('\n  ...\n');
+  if (joined.length <= maxChars) return joined;
+  const cut = joined.lastIndexOf('\n', maxChars);
+  const head = cut > maxChars / 2 ? joined.slice(0, cut) : joined.slice(0, maxChars);
+  return `${head}\n[... diff snippet capped at ${maxChars} chars; read the file if you need more context]`;
+}
+
 export function opReplace(op, ctx) {
   const abs = ctx.sandbox.resolveForWrite(op.path);
   const rel = ctx.sandbox.rel(abs);
@@ -123,6 +240,7 @@ export function opReplace(op, ctx) {
   const pre = ctx.journal.snapshot(abs);
   const entry = ctx.journal.record({ op: 'replace', path: abs, pre, existed: true });
   Journal.atomicWrite(abs, Buffer.from(updated, 'utf8'));
+  const snippet = buildEditSnippet(original, updated);
 
   return {
     entry,
@@ -132,6 +250,7 @@ export function opReplace(op, ctx) {
       occurrences,
       ...(hunks > 1 ? { hunks } : {}),
       delta: updated.split('\n').length - original.split('\n').length,
+      ...(snippet ? { snippet } : {}),
     },
   };
 }

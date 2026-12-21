@@ -6,7 +6,9 @@ import { Sandbox } from '../src/agent/sandbox.js';
 import { DaIgnore } from '../src/agent/daignore.js';
 import { Journal } from '../src/agent/journal.js';
 import { normalizeBatch, normalizeOp } from '../src/agent/ops/schema.js';
-import { executeBatch } from '../src/agent/ops/executor.js';
+import { executeBatch, formatResults } from '../src/agent/ops/executor.js';
+import { truncateMiddle } from '../src/agent/ops/readers.js';
+import { buildEditSnippet } from '../src/agent/ops/writers.js';
 import {
   POSIX_MODES,
   DISTINCT,
@@ -663,5 +665,158 @@ describe('multi-hunk and regex replace, virtual overlay, grep out modes, and sof
     ]);
     expect(out.status).toBe('plan-failed');
     expect(exists('out.txt')).toBe(false);
+  });
+});
+
+describe('cross-harness aliases, middle truncation, and replace diff snippets', () => {
+  it('normalizes cross-harness field aliases across read, write, replace, grep, and shell', () => {
+    expect(normalizeOp({ op: 'read', file_path: 'a.js', offset: 2, limit: 5 }, 0)).toEqual({
+      op: 'read',
+      path: 'a.js',
+      lines: [2, 6],
+    });
+    expect(normalizeOp({ op: 'write', filePath: 'out.txt', content: 'hello' }, 0)).toEqual({
+      op: 'write',
+      path: 'out.txt',
+      text: 'hello',
+    });
+    expect(
+      normalizeOp(
+        {
+          op: 'replace',
+          file_path: 'a.js',
+          old_string: 'const a = 1;',
+          new_string: 'const a = 2;',
+          replace_all: true,
+        },
+        0,
+      ),
+    ).toEqual({
+      op: 'replace',
+      path: 'a.js',
+      old: 'const a = 1;',
+      new: 'const a = 2;',
+      all: true,
+    });
+    expect(
+      normalizeOp(
+        {
+          op: 'replace',
+          filename: 'a.js',
+          edits: [{ oldText: 'const a = 1;', newText: 'const a = 2;' }],
+        },
+        0,
+      ),
+    ).toEqual({
+      op: 'replace',
+      path: 'a.js',
+      edits: [{ old: 'const a = 1;', new: 'const a = 2;' }],
+    });
+    expect(normalizeOp({ op: 'shell', script: 'npm test', workdir: 'src' }, 0)).toEqual({
+      op: 'shell',
+      cmd: 'npm test',
+      cwd: 'src',
+    });
+    expect(() => normalizeOp({ op: 'write', file_path: 'a.txt' }, 0)).toThrow(
+      /missing required field "text".*write takes: path \(required\), text \(required\), overwrite \(optional\)/,
+    );
+  });
+
+  it('middle-truncates long outputs keeping 1/3 head and 2/3 tail on line boundaries', () => {
+    const body = [
+      'FIRST_ERROR: missing header foo.h',
+      ...Array.from({ length: 400 }, (_, i) => `line ${i + 1}: routine build output padding`),
+      'FINAL_TRACEBACK: AssertionError in test_suite',
+    ].join('\n');
+    const res = truncateMiddle(body, 600, '/tmp/run-1.log');
+    expect(res.truncated).toBe(true);
+    expect(res.text).toContain('FIRST_ERROR: missing header foo.h');
+    expect(res.text).toContain('FINAL_TRACEBACK: AssertionError in test_suite');
+    expect(res.text).toMatch(/\[\.\.\. \d+ chars omitted \(lines \d+-\d+ of 402\)\./);
+    expect(res.text).toContain('/tmp/run-1.log');
+  });
+
+  it('returns a line-numbered context diff snippet on replace and renders it in da_results', async () => {
+    const out = await run([
+      {
+        op: 'replace',
+        path: 'a.js',
+        old: 'const b = 2;',
+        new: 'const b = 42;\nconst c = 99;',
+      },
+    ]);
+    expect(out.status).toBe('ok');
+    const rep = out.results[0].result;
+    expect(rep.snippet).toContain('  1 | const a = 1;');
+    expect(rep.snippet).toContain('- 2 | const b = 2;');
+    expect(rep.snippet).toContain('+ 2 | const b = 42;');
+    expect(rep.snippet).toContain('+ 3 | const c = 99;');
+    expect(rep.snippet).toContain('  4 | const a2 = 1;');
+
+    const formatted = formatResults(out);
+    expect(formatted).toContain('[0] replace: a.js replaced (1x, +1 lines)');
+    expect(formatted).toContain('- 2 | const b = 2;');
+    expect(formatted).toContain('+ 2 | const b = 42;');
+
+    // Distant multi-hunk edits separate chunks with `...` instead of dumping middle lines
+    const bigOrig = Array.from({ length: 80 }, (_, i) => `const v${i + 1} = ${i + 1};`).join('\n');
+    const bigUpd = bigOrig
+      .replace('const v2 = 2;', 'const v2 = 200;')
+      .replace('const v78 = 78;', 'const v78 = 780;');
+    const multiSnippet = buildEditSnippet(bigOrig, bigUpd);
+    expect(multiSnippet).toContain('-  2 | const v2 = 2;');
+    expect(multiSnippet).toContain('+  2 | const v2 = 200;');
+    expect(multiSnippet).toContain('  ...');
+    expect(multiSnippet).toContain('- 78 | const v78 = 78;');
+    expect(multiSnippet).toContain('+ 78 | const v78 = 780;');
+    expect(multiSnippet).not.toContain('const v40 = 40;');
+  });
+
+  it('normalizes cross-harness op aliases and executes session.name ops cleanly', async () => {
+    expect(normalizeOp({ op: 'bash', command: 'echo hi' }, 0)).toEqual({
+      op: 'shell',
+      cmd: 'echo hi',
+    });
+    expect(normalizeOp({ op: 'read_file', file_path: 'a.js', start_line: 1, end_line: 2 }, 0)).toEqual({
+      op: 'read',
+      path: 'a.js',
+      lines: [1, 2],
+    });
+    expect(normalizeOp({ op: 'str_replace', file: 'a.js', old_str: 'a', new_str: 'b' }, 0)).toEqual({
+      op: 'replace',
+      path: 'a.js',
+      old: 'a',
+      new: 'b',
+    });
+    expect(normalizeOp({ op: 'ls', dir: 'src' }, 0)).toEqual({
+      op: 'list',
+      path: 'src',
+    });
+    expect(normalizeOp({ op: 'session.name', title: 'auth-audit' }, 0)).toEqual({
+      op: 'session.name',
+      name: 'auth-audit',
+    });
+    expect(normalizeOp({ 'session.name': 'quick-fix' }, 0)).toEqual({
+      op: 'session.name',
+      name: 'quick-fix',
+    });
+
+    const seenNames = [];
+    const out = await run(
+      [{ op: 'session.name', name: 'parity-sync' }],
+      {
+        setSessionName: (nm, meta) => {
+          seenNames.push({ nm, meta });
+          return { name: nm, tabTitle: nm ? `davai-${nm}` : 'davai' };
+        },
+      },
+    );
+    expect(out.status).toBe('ok');
+    expect(seenNames).toEqual([{ nm: 'parity-sync', meta: { source: 'agent' } }]);
+    expect(out.results[0].result).toEqual({
+      name: 'parity-sync',
+      tabTitle: 'davai-parity-sync',
+    });
+    expect(formatResults(out)).toContain('session named "parity-sync" (tab title: davai-parity-sync)');
   });
 });

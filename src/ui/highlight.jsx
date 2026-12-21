@@ -340,13 +340,14 @@ export function tokenizeInput(text, opts = {}) {
   if (mode === 'path') return tokenizePathInput(text);
   if (mode === 'shell' || shellMode) return tokenizeShell(text, { sandbox, cwd });
 
-  if (text === 'sh' || text.startsWith('sh ')) {
-    const head = [{ start: 0, end: 2, color: colors.warn, bold: true }];
-    if (text.length === 2) return head;
-    const rest = tokenizeShell(text.slice(2), { sandbox, cwd }).map((s) => ({
+  if (text === 'sh' || text.startsWith('sh ') || text.startsWith('$ ')) {
+    const headLen = text.startsWith('$ ') ? 1 : 2;
+    const head = [{ start: 0, end: headLen, color: colors.warn, bold: true }];
+    if (text.length === headLen) return head;
+    const rest = tokenizeShell(text.slice(headLen), { sandbox, cwd }).map((s) => ({
       ...s,
-      start: s.start + 2,
-      end: s.end + 2,
+      start: s.start + headLen,
+      end: s.end + headLen,
     }));
     return [...head, ...rest];
   }

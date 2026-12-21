@@ -25,6 +25,14 @@
     <div id="app" hidden>
       <header>
         <span class="dot" id="conn" title="disconnected"></span>
+        <button id="tab-name-btn" class="chip tab-name-btn" title="Click to name this session &amp; browser/terminal tab (davai-&lt;name&gt;)">
+          <span id="tab-name-label">davai</span>
+        </button>
+        <span id="tab-name-edit" class="tab-name-edit" hidden>
+          <input id="tab-name-input" type="text" placeholder="session-name" maxlength="80" autocomplete="off" spellcheck="false" />
+          <button id="tab-name-save" class="chip" type="button">save</button>
+          <button id="tab-name-cancel" class="chip plain" type="button">✕</button>
+        </span>
         <strong id="model">—</strong>
         <span id="codemode-badge" class="tx-badge" title="Code Mode (tx) active — click to open REPL" hidden>tx</span>
         <span class="muted" id="cwd"></span>

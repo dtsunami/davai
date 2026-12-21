@@ -644,4 +644,74 @@ describe('event stream', () => {
     });
     expect(session.pastes.get(1)?.text).toBe('line one\nline two\nline three');
   });
+
+  it('renames session via POST /api/name, rotates web tokens, and supports /name, /save, /web, and .yolo commands', async () => {
+    const { handleCommand } = await import('../src/ui/commands.js');
+    let liveName = '';
+    session.setName = (raw, { source = 'operator' } = {}) => {
+      const clean = String(raw || '').replace(/^davai-/i, '').trim();
+      liveName = clean;
+      const payload = {
+        name: clean,
+        tabTitle: clean ? `davai-${clean}` : 'davai',
+        source,
+      };
+      bus.publish('session-name', payload);
+      bus.publish('session-changed', null);
+      return payload;
+    };
+    Object.defineProperty(session, 'name', { get: () => liveName, configurable: true });
+    Object.defineProperty(session, 'tabTitle', {
+      get: () => (liveName ? `davai-${liveName}` : 'davai'),
+      configurable: true,
+    });
+
+    const renameRes = await fetch(url('/api/name'), {
+      method: 'POST',
+      headers: auth({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ name: 'gui-parity' }),
+    });
+    expect(renameRes.status).toBe(200);
+    expect(await renameRes.json()).toEqual({
+      ok: true,
+      name: 'gui-parity',
+      tabTitle: 'davai-gui-parity',
+    });
+
+    const desc = await (await fetch(url('/api/session'), { headers: auth() })).json();
+    expect(desc.sessionName).toBe('gui-parity');
+    expect(desc.tabTitle).toBe('davai-gui-parity');
+
+    // TUI slash commands: `/name`, `.yolo`, `/save`
+    const pushed = [];
+    const deps = {
+      session,
+      push: (m) => pushed.push(m),
+      setPane: () => {},
+      exit: () => {},
+      refresh: () => {},
+    };
+    await handleCommand('/name tui-parity', deps);
+    expect(session.tabTitle).toBe('davai-tui-parity');
+
+    session.log.event = () => {};
+    await handleCommand('.yolo', deps);
+    expect(session.cfg.yolo).toBe(true);
+
+    await handleCommand('/save 1 saved.py', deps);
+    expect(pushed.some((m) => m.message?.includes('saved artifact #1'))).toBe(true);
+
+    // Token rotation invalidates prior token immediately
+    const oldToken = server.token;
+    const nextToken = server.rotateToken('rotated-secret-token');
+    expect(nextToken).toBe('rotated-secret-token');
+    const oldProbe = await fetch(url('/api/session'), {
+      headers: { authorization: `Bearer ${oldToken}` },
+    });
+    expect(oldProbe.status).toBe(401);
+    const newProbe = await fetch(url('/api/session'), {
+      headers: { authorization: `Bearer ${nextToken}` },
+    });
+    expect(newProbe.status).toBe(200);
+  });
 });

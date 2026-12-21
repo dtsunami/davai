@@ -138,6 +138,7 @@ const EVENTS = [
   // Commands that open a pane in the REPL, and config changes made from either view.
   'pane',
   'session-changed',
+  'session-name',
 ];
 
 // --- event handling ---
@@ -174,6 +175,15 @@ function handle(type, d) {
       else if (d.pane === 'env') { setTab('models'); toggleEnv(true); }
       else if (PANE_TAB[d.pane]) setTab(PANE_TAB[d.pane]);
       else if (d.pane === null) setTab('chat');
+      break;
+    case 'session-name':
+      if (d) {
+        if (state.session) {
+          state.session.sessionName = d.name || '';
+          state.session.tabTitle = d.tabTitle || 'davai';
+        }
+        applySessionTitle(d.name || '', d.tabTitle || 'davai');
+      }
       break;
     case 'session-changed':
       refreshSession();
@@ -555,7 +565,7 @@ function renderEntry(e) {
   }
 }
 
-const MUTATING = new Set(['write', 'replace', 'delete', 'move', 'tx', 'shell']);
+const MUTATING = new Set(['write', 'replace', 'delete', 'move', 'tx', 'shell', 'session.name']);
 
 function opLabel(op) {
   switch (op.op) {
@@ -565,6 +575,7 @@ function opLabel(op) {
     case 'grep':
     case 'glob': return `${op.op}: "${op.pattern}" in ${op.path}`;
     case 'read': return `read: ${op.path}${op.lines ? ` [${op.lines[0]}-${op.lines[1]}]` : ''}`;
+    case 'session.name': return `session.name: ${op.name || '(clear)'}`;
     default: return `${op.op}: ${op.path || ''}`;
   }
 }
@@ -578,6 +589,7 @@ function summarize(r) {
     case 'move': return `${x.from} → ${x.to}`;
     case 'tx': return x.changes?.length ? `tx: ${x.changes.length} file(s) modified (${x.opsCount} fs ops)` : `tx: ${x.opsCount || 0} fs ops (read-only)`;
     case 'shell': return `$ ${x.cmd} (exit ${x.exitCode}, ${x.durationMs}ms)`;
+    case 'session.name': return x.name ? `session named "${x.name}" (${x.tabTitle})` : `session name cleared (${x.tabTitle || 'davai'})`;
     default: return `${r.op} ${x.path || 'ok'}`;
   }
 }
@@ -900,7 +912,44 @@ function toggleThinkPop(open) {
   }
 }
 
+function applySessionTitle(name, explicitTabTitle) {
+  const clean = String(name || '').replace(/^(?:davai|baffle)-/i, '').trim();
+  const tabTitle = explicitTabTitle || (clean ? `davai-${clean}` : 'davai');
+  document.title = tabTitle;
+  $('tab-name-label').textContent = clean ? tabTitle : 'davai';
+}
+
+function openTabNameEditor() {
+  $('tab-name-btn').hidden = true;
+  $('tab-name-edit').hidden = false;
+  const inp = $('tab-name-input');
+  inp.value = state.session?.sessionName || '';
+  inp.focus();
+  inp.select();
+}
+
+function closeTabNameEditor() {
+  $('tab-name-edit').hidden = true;
+  $('tab-name-btn').hidden = false;
+}
+
+async function saveTabNameEditor() {
+  const raw = $('tab-name-input').value.trim();
+  closeTabNameEditor();
+  try {
+    const r = await api('/api/name', { name: raw });
+    if (state.session) {
+      state.session.sessionName = r.name || '';
+      state.session.tabTitle = r.tabTitle || 'davai';
+    }
+    applySessionTitle(r.name || '', r.tabTitle || 'davai');
+  } catch (e) {
+    pushEntry({ type: 'error', message: e.message });
+  }
+}
+
 function renderHeader(d) {
+  applySessionTitle(d.sessionName || '', d.tabTitle || 'davai');
   $('model').textContent = `${d.provider}/${d.model}`;
   $('cwd').textContent = d.cwd || '';
   $('codemode-badge').hidden = !d.codeMode;
@@ -2910,6 +2959,14 @@ function bind() {
   });
   $('approval-secret').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') { e.preventDefault(); answer(true); }
+  });
+
+  $('tab-name-btn').onclick = openTabNameEditor;
+  $('tab-name-save').onclick = () => saveTabNameEditor();
+  $('tab-name-cancel').onclick = closeTabNameEditor;
+  $('tab-name-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveTabNameEditor(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeTabNameEditor(); }
   });
 
   for (const t of TABS) $(`tab-${t}`).onclick = () => setTab(t);

@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runShell } from '../src/agent/ops/shell.js';
+import { runShell, collapseCarriageReturns } from '../src/agent/ops/shell.js';
 import { Sandbox } from '../src/agent/sandbox.js';
 import { DaIgnore } from '../src/agent/daignore.js';
 
@@ -138,5 +138,49 @@ describe('shell cancellation and process-tree kill (all platforms)', () => {
     );
     expect(r.cancelled).toBe(true);
     expect(fs.existsSync(marker)).toBe(false);
+  });
+});
+
+describe('shell output shaping (carriage-return collapsing and 1/3 head + 2/3 tail truncation)', () => {
+  it('collapses carriage-return progress frames while preserving normal newlines and CRLF', () => {
+    expect(collapseCarriageReturns('step 1\r\n\rdownloading 10%\rdownloading 50%\rdownloading 100%\r\ndone\n')).toBe(
+      'step 1\ndownloading 100%\ndone\n',
+    );
+    // Trailing bare \r (e.g. progress bar cleared before \n) keeps the last non-empty frame
+    expect(collapseCarriageReturns('frame 1\rframe 2\r\nnext')).toBe('frame 2\nnext');
+  });
+
+  it('collapses live CR progress output and middle-truncates >100KB output with readable spill path', async () => {
+    const script = path.join(base, 'emit.mjs');
+    fs.writeFileSync(
+      script,
+      [
+        'for (let i = 1; i <= 50; i++) process.stdout.write(`\\rprogress ${i}%`);',
+        'process.stdout.write("\\nHEAD_ERROR: first failure\\n");',
+        'for (let i = 0; i < 4000; i++) process.stdout.write(`padding line ${i} ${"x".repeat(30)}\\n`);',
+        'process.stdout.write("TAIL_ERROR: final summary\\n");',
+      ].join('\n'),
+    );
+
+    const sessionDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'davai-shell-sess-')));
+    try {
+      const sb = new Sandbox({ cwd: base, roDirs: [sessionDir], ignore: DaIgnore.fromDir(base) });
+      const r = await runShell(
+        { cmd: 'node emit.mjs' },
+        { sandbox: sb, journal: { dir: sessionDir }, shellTimeout: 10_000 },
+      );
+
+      expect(r.exitCode).toBe(0);
+      expect(r.outputTruncated).toBe(true);
+      expect(r.stdout).toContain('progress 50%');
+      expect(r.stdout).not.toContain('progress 10%');
+      expect(r.stdout).toContain('HEAD_ERROR: first failure');
+      expect(r.stdout).toContain('TAIL_ERROR: final summary');
+      expect(r.fullOutputPath).toBeTruthy();
+      expect(fs.existsSync(r.fullOutputPath)).toBe(true);
+      expect(r.stdout).toContain(r.fullOutputPath);
+    } finally {
+      fs.rmSync(sessionDir, { recursive: true, force: true });
+    }
   });
 });

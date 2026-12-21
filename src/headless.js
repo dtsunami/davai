@@ -15,6 +15,7 @@ import { createSession } from './session/bootstrap.js';
 export async function runHeadless(input, opts = {}) {
   const session = await createSession({
     cwd: opts.cwd,
+    name: opts.name,
     overrides: opts.overrides,
     resume: opts.resume,
     acceptStalePrompts: opts.acceptStalePrompts,
@@ -176,7 +177,12 @@ export async function runHeadless(input, opts = {}) {
   log.close(failed ? 'error' : 'done');
   }
 
-  emit({ type: 'done', stats: agent.stats, session: log.id });
+  emit({
+    type: 'done',
+    stats: agent.stats,
+    session: log.id,
+    ...(session.name ? { sessionName: session.name, tabTitle: session.tabTitle } : {}),
+  });
   if (!opts.json) {
     const cost = agent.stats.costUnknown
       ? 'cost n/a'
@@ -291,6 +297,8 @@ function describeOp(op) {
     case 'grep':
     case 'glob':
       return `${op.op}: ${op.pattern} in ${op.path}`;
+    case 'session.name':
+      return `session.name: ${op.name || '(clear)'}`;
     default:
       return `${op.op}: ${op.path}`;
   }
